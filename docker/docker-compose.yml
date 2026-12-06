@@ -10,4 +10,4 @@ services:
       - ../backend:/app
     environment:
       - PYTHONUNBUFFERED=1
-      - GABTRADE_API_TOKEN: dev-local-token
+      - GABTRADE_API_TOKEN=dev-local-token

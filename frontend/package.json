@@ -2,7 +2,12 @@
   "name": "gabtrade",
   "version": "0.0.1",
   "description": "GabTrade desktop trading scanner",
-  "author": "GabTrade",
+  "author": {
+    "name": "gabost10297",
+    "email": "244305809+gabost10297@users.noreply.github.com",
+    "url": "https://github.com/gabost10297"
+  },
+  "homepage": "https://github.com/gabost10297/GabTrade",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev:renderer": "vite",

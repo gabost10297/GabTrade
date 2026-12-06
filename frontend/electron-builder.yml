@@ -17,4 +17,6 @@ linux:
   category: Finance
 publish:
   provider: github
+  owner: gabost10297
+  repo: GabTrade
   releaseType: release

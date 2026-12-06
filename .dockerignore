@@ -1,0 +1,10 @@
+.git
+.github
+release-out
+frontend/node_modules
+frontend/dist
+frontend/dist-electron
+frontend/dist-renderer
+backend/__pycache__
+backend/.venv
+*.pyc

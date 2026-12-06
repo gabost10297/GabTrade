@@ -1,0 +1,33 @@
+# ETAP 1: Budowanie binarki silnika Pythona
+FROM python:3.11-slim-bookworm AS backend-builder
+
+WORKDIR /build/backend
+RUN apt-get update && apt-get install -y --no-install-recommends binutils && rm -rf /var/lib/apt/lists/*
+
+COPY backend/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt pyinstaller
+
+COPY backend/ .
+RUN pyinstaller --onefile --name engine-server \
+    --add-data "config:config" \
+    --collect-submodules uvicorn \
+    --collect-submodules websockets \
+    server.py
+
+# ETAP 2: Budowanie paczek Electrona (.AppImage, .deb)
+FROM electronuserland/builder:20 AS electron-builder
+
+WORKDIR /build/frontend
+COPY frontend/package*.json ./
+RUN npm ci
+
+COPY frontend/ .
+# Kopiujemy gotową binarkę Pythona do katalogu, który podbierze electron-builder
+COPY --from=backend-builder /build/backend/dist/engine-server ./resources/backend/engine-server
+
+RUN npm run build && npx electron-builder --linux AppImage deb --publish never
+
+# ETAP 3: Eksport samych artefaktów
+FROM scratch AS export-stage
+COPY --from=electron-builder /build/frontend/dist/*.AppImage /
+COPY --from=electron-builder /build/frontend/dist/*.deb /

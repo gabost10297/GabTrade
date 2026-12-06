@@ -1,0 +1,36 @@
+markets:
+  US500:
+    display_name: "US500 (S&P 500)"
+    timezone: "Europe/Warsaw"
+    session_start: "15:30"
+    session_end: "21:45"
+    skip_weekends: true
+    max_spread: 1.5
+    spread_buffer: 0.5
+    atr_sl_mult: 1.2
+    rr_ratio: 2.0
+    adx_min: 20.0
+
+  GOLD:
+    display_name: "GOLD (XAU/USD)"
+    timezone: "Europe/Warsaw"
+    session_start: "08:00"
+    session_end: "21:30"
+    skip_weekends: true
+    max_spread: 0.8
+    spread_buffer: 0.4
+    atr_sl_mult: 1.8
+    rr_ratio: 2.0
+    adx_min: 22.0
+
+  BTC:
+    display_name: "BITCOIN (BTC/USD)"
+    timezone: "Europe/Warsaw"
+    session_start: "00:00"
+    session_end: "23:59"
+    skip_weekends: false
+    max_spread: 80.0
+    spread_buffer: 35.0
+    atr_sl_mult: 1.5
+    rr_ratio: 2.2
+    adx_min: 25.0

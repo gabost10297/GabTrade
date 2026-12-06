@@ -1,0 +1,11 @@
+release-out/
+frontend/node_modules/
+frontend/dist/
+frontend/dist-electron/
+frontend/dist-renderer/
+frontend/resources/
+backend/__pycache__/
+backend/build/
+backend/dist/
+backend/.venv/
+*.spec

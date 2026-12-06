@@ -1,0 +1,20 @@
+appId: com.gabtrade.app
+productName: GabTrade
+directories:
+  output: dist
+files:
+  - dist-electron/**/*
+  - dist-renderer/**/*
+extraResources:
+  - from: resources/backend
+    to: backend
+    filter:
+      - "**/*"
+linux:
+  target:
+    - AppImage
+    - deb
+  category: Finance
+publish:
+  provider: github
+  releaseType: release

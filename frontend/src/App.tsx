@@ -18,10 +18,12 @@ export default function App() {
 
     async function connect() {
       try {
-        const url = await window.gabTrade.getBackendUrl();
+        const { url, token } = await window.tradingDesk.getBackendConfig();
         setBackendUrl(url);
 
-        const res = await fetch(`${url}/health`);
+        const res = await fetch(`${url}/health`, {
+          headers: { "X-App-Token": token },
+        });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data: HealthResponse = await res.json();
         setHealth(data);
@@ -29,15 +31,28 @@ export default function App() {
         const wsUrl = url.replace(/^http/, "ws") + "/ws";
         ws = new WebSocket(wsUrl);
         ws.onopen = () => {
-          setWsStatus("Połączono — wysyłam ping...");
-          ws?.send("ping");
+          setWsStatus("Autoryzacja...");
+          ws?.send(JSON.stringify({ type: "auth", token }));
         };
         ws.onmessage = (e) => {
           if (e.data === "pong") {
-            setWsStatus("Połączono (ping/pong OK)");
+            setWsStatus("Połączono (auth + ping/pong OK)");
+            return;
+          }
+          try {
+            const payload = JSON.parse(e.data);
+            if (payload.type === "welcome") {
+              setWsStatus("Zautoryzowano — wysyłam ping...");
+              ws?.send("ping");
+            }
+          } catch {
+            // Ignorujemy nieoczekiwane ramki tekstowe
           }
         };
         ws.onerror = () => setWsStatus("Błąd WebSocket");
+        ws.onclose = (e) => {
+          if (e.code === 1008) setWsStatus("Odrzucono autoryzację (1008)");
+        };
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }

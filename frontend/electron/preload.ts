@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 
-contextBridge.exposeInMainWorld("gabTrade", {
-  getBackendUrl: (): Promise<string> => ipcRenderer.invoke("backend:get-url"),
+contextBridge.exposeInMainWorld("tradingDesk", {
+  getBackendConfig: (): Promise<{ url: string; token: string }> =>
+    ipcRenderer.invoke("backend:config"),
 });

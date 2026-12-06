@@ -2,8 +2,8 @@
 
 declare global {
   interface Window {
-    gabTrade: {
-      getBackendUrl: () => Promise<string>;
+    tradingDesk: {
+      getBackendConfig: () => Promise<{ url: string; token: string }>;
     };
   }
 }

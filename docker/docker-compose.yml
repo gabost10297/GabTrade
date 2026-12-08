@@ -8,6 +8,7 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ../backend:/app
+    env_file:
+      - ../.env
     environment:
       - PYTHONUNBUFFERED=1
-      - GABTRADE_API_TOKEN=dev-local-token

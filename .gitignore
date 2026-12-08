@@ -8,6 +8,7 @@ backend/__pycache__/
 backend/build/
 backend/dist/
 backend/.venv/
+backend/data/
 *.spec
 .env
 .env.*

@@ -1,0 +1,129 @@
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
+
+SignalType = Literal["BUY", "SELL", "WAIT"]
+RegimeType = Literal["TREND_UP", "TREND_DOWN", "RANGING", "HIGH_SPREAD", "OUT_OF_SESSION"]
+OutcomeType = Literal["OPEN", "WIN", "LOSS"]
+FeedMode = Literal["binance", "replay"]
+TimeframeType = Literal["M5", "M15", "H1"]
+BinanceMarketType = Literal["spot", "futures"]
+
+
+@dataclass(slots=True)
+class MarketProfile:
+    symbol: str
+    atr_sl_multiplier: float = 1.5
+    risk_reward: float = 2.0
+    max_spread: float = 5.0
+    digits: int = 2
+    timezone: str = "UTC"
+    binance_symbol: str = ""
+    binance_market: BinanceMarketType = "spot"
+    session_start: str | None = None
+    session_end: str | None = None
+    session_weekdays: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6)
+
+
+@dataclass(slots=True)
+class Candle:
+    time: int  # Unix timestamp w sekundach (wymagany przez Lightweight Charts)
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    spread: float
+    is_closed: bool = True
+
+    def to_chart_dict(self) -> dict[str, float | int | bool]:
+        return {
+            "time": self.time,
+            "open": self.open,
+            "high": self.high,
+            "low": self.low,
+            "close": self.close,
+            "volume": self.volume,
+            "spread": self.spread,
+            "is_closed": self.is_closed,
+        }
+
+
+@dataclass(slots=True)
+class StrategyEvaluation:
+    symbol: str
+    strategy: str
+    time: int
+    signal: SignalType
+    regime: RegimeType
+    confidence: float
+    reason: str
+    price: float
+    spread: float
+    max_spread: float
+    atr: float
+    ema_fast: float
+    ema_slow: float
+    rsi: float
+    entry: float | None = None
+    stop_loss: float | None = None
+    take_profit: float | None = None
+    risk_reward: float = 2.0
+    overlays: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class SignalLogEntry:
+    id: str
+    time: int
+    symbol: str
+    strategy: str
+    signal: Literal["BUY", "SELL"]
+    entry: float
+    stop_loss: float
+    take_profit: float
+    risk_reward: float
+    confidence: float
+    reason: str
+    outcome: OutcomeType = "OPEN"
+    exit_price: float | None = None
+    resolved_time: int | None = None
+    pnl_points: float | None = None
+    pnl_r: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def build_price_lines(
+    entry: float,
+    stop_loss: float,
+    take_profit: float,
+    entry_title: str,
+) -> list[dict[str, Any]]:
+    """Buduje jednolitą definicję linii poziomów cenowych (Entry, SL, TP) dla wykresu."""
+    return [
+        {
+            "id": "entry",
+            "title": entry_title,
+            "price": entry,
+            "color": "#38bdf8",
+            "style": "solid",
+        },
+        {
+            "id": "sl",
+            "title": "SL",
+            "price": stop_loss,
+            "color": "#ef4444",
+            "style": "dashed",
+        },
+        {
+            "id": "tp",
+            "title": "TP",
+            "price": take_profit,
+            "color": "#22c55e",
+            "style": "dashed",
+        },
+    ]

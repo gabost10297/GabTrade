@@ -1,95 +1,73 @@
-import { useEffect, useState } from "react";
+import { MarketChart } from "./components/MarketChart";
+import { MarketTabs } from "./components/MarketTabs";
+import { SignalLogPanel } from "./components/SignalLogPanel";
+import { StrategyPanel } from "./components/StrategyPanel";
+import { TopBar } from "./components/TopBar";
+import { useMarketStream } from "./hooks/useMarketStream";
+import { StrategyEvaluation } from "./types/market";
+import "./App.css";
 
-interface HealthResponse {
-  status: string;
-  version: string;
-  packaged: boolean;
-  markets: string[];
-}
+export function App() {
+  const {
+    backendUrl,
+    health,
+    wsStatus,
+    error,
+    feedMode,
+    timeframe,
+    isSwitching,
+    markets,
+    activeSymbol,
+    overview,
+    snapshot,
+    liveUpdate,
+    signalLog,
+    selectMarket,
+    updateConfig,
+  } = useMarketStream();
 
-export default function App() {
-  const [backendUrl, setBackendUrl] = useState<string>("");
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [wsStatus, setWsStatus] = useState<string>("Łączenie...");
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let ws: WebSocket | null = null;
-
-    async function connect() {
-      try {
-        const { url, token } = await window.tradingDesk.getBackendConfig();
-        setBackendUrl(url);
-
-        const res = await fetch(`${url}/health`, {
-          headers: { "X-App-Token": token },
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data: HealthResponse = await res.json();
-        setHealth(data);
-
-        const wsUrl = url.replace(/^http/, "ws") + "/ws";
-        ws = new WebSocket(wsUrl);
-        ws.onopen = () => {
-          setWsStatus("Autoryzacja...");
-          ws?.send(JSON.stringify({ type: "auth", token }));
-        };
-        ws.onmessage = (e) => {
-          if (e.data === "pong") {
-            setWsStatus("Połączono (auth + ping/pong OK)");
-            return;
-          }
-          try {
-            const payload = JSON.parse(e.data);
-            if (payload.type === "welcome") {
-              setWsStatus("Zautoryzowano — wysyłam ping...");
-              ws?.send("ping");
-            }
-          } catch {
-            // Ignorujemy nieoczekiwane ramki tekstowe
-          }
-        };
-        ws.onerror = () => setWsStatus("Błąd WebSocket");
-        ws.onclose = (e) => {
-          if (e.code === 1008) setWsStatus("Odrzucono autoryzację (1008)");
-        };
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    }
-
-    connect();
-    return () => ws?.close();
-  }, []);
+  const activeEval: StrategyEvaluation | null =
+    liveUpdate?.symbol === activeSymbol
+      ? liveUpdate.evaluation
+      : overview[activeSymbol] ?? snapshot?.evaluation ?? null;
 
   return (
-    <div style={{ padding: 24, maxWidth: 680 }}>
-      <h1 style={{ marginTop: 0 }}>GabTrade v0.0.1</h1>
-      <p>
-        Backend: <code>{backendUrl || "..."}</code>
-      </p>
-      <p>
-        WebSocket: <strong>{wsStatus}</strong>
-      </p>
+    <div className="app-shell">
+      <TopBar
+        version={health?.version ?? "0.2.0"}
+        feedMode={feedMode}
+        timeframe={timeframe}
+        isSwitching={isSwitching}
+        backendUrl={backendUrl}
+        wsStatus={wsStatus}
+        onConfigChange={updateConfig}
+      />
 
-      {error && (
-        <div style={{ padding: 12, background: "#7f1d1d", borderRadius: 6 }}>
-          Błąd połączenia: {error}
-        </div>
-      )}
+      {error && <div className="error-banner">Błąd połączenia: {error}</div>}
 
-      {health && (
-        <pre
-          style={{
-            padding: 16,
-            background: "#1e293b",
-            borderRadius: 8,
-            overflow: "auto",
-          }}
-        >
-          {JSON.stringify(health, null, 2)}
-        </pre>
-      )}
+      <MarketTabs
+        markets={markets}
+        activeSymbol={activeSymbol}
+        overview={overview}
+        onSelectMarket={selectMarket}
+      />
+
+      <main className="workspace">
+        <section className="chart-panel">
+          <MarketChart snapshot={snapshot} liveUpdate={liveUpdate} />
+        </section>
+
+        <aside className="strategy-panel">
+          <StrategyPanel evaluation={activeEval} timeframe={timeframe} />
+          <SignalLogPanel
+            signalLog={signalLog}
+            activeSymbol={activeSymbol}
+            onSelectMarket={selectMarket}
+          />
+        </aside>
+      </main>
     </div>
   );
 }
+
+export default App;

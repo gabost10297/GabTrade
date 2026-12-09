@@ -7,14 +7,16 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api import ConnectionManager, create_api_router
+from engine.email_notifier import EmailNotifier
 from engine.settings import AppSettings, get_resource_path, load_app_settings
 from engine.strategy_engine import StrategyEngine
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.2"
 
 
 def create_app(settings: AppSettings | None = None) -> FastAPI:
     active_settings = settings or load_app_settings()
+    email_notifier = EmailNotifier(active_settings.email)
 
     engine = StrategyEngine(
         config_path=get_resource_path("config/markets.yaml"),
@@ -22,6 +24,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         timeframe=active_settings.default_timeframe,
         replay_interval_sec=active_settings.replay_interval_sec,
         binance_poll_sec=active_settings.binance_poll_sec,
+        email_notifier=email_notifier,
     )
     ws_manager = ConnectionManager(
         engine=engine,
@@ -62,6 +65,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             ws_manager=ws_manager,
             settings=active_settings,
             app_version=APP_VERSION,
+            email_notifier=email_notifier,
         )
     )
     return application

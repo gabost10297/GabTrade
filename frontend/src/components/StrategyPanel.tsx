@@ -62,7 +62,7 @@ export function StrategyPanel({ evaluation, timeframe }: StrategyPanelProps) {
           {evaluation.htf_bias && (
             <span
               className={`htf-badge htf-${evaluation.htf_bias.toLowerCase()}`}
-              title="Filtr kierunku z zamkniętych świec H1 (EMA20/EMA50)"
+              title="Filtr kierunku z zamkniętych świec H1"
             >
               H1 Bias: {evaluation.htf_bias}
             </span>

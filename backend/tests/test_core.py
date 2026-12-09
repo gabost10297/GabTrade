@@ -9,17 +9,26 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from backtesting.htf import align_h1_biases_to_candles, build_htf_bias_table
+from backtesting.report import print_report
 from backtesting.runner import (
     compute_metrics,
+    compute_trade_breakdown_stats,
+    count_overnight_rollovers,
     run_parameter_sweep,
     run_symbol_backtest,
     split_half_window_r,
 )
 from engine.candle_store import CandleStore
+from engine.email_notifier import (
+    EmailCooldownError,
+    EmailNotConfiguredError,
+    EmailNotifier,
+    EmailSendError,
+)
 from engine.markets import is_in_session, load_market_profiles
 from engine.models import Candle, MarketProfile, SignalLogEntry
 from engine.replay_feed import ReplayFeed
-from engine.settings import AppSettings, get_resource_path, load_app_settings
+from engine.settings import AppSettings, EmailSettings, get_resource_path, load_app_settings
 from engine.signal_tracker import SignalTracker, build_signal_entry, resolve_signal_on_candle
 from engine.strategy_engine import StrategyEngine
 from strategies import PullbackStrategy, create_strategy
@@ -752,8 +761,20 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(gold.risk_reward, 3.0)
         self.assertEqual(gold.sl_atr_mult, 2.25)
         self.assertEqual(gold.atr_sl_multiplier, 2.25)
-        self.assertEqual(gold.htf_filter, "h1_ema20_50")
+        self.assertEqual(gold.htf_filter, "h1_ema20_50_200")
         self.assertEqual(gold.digits, 2)
+        self.assertEqual(len(gold.signal_profiles()), 2)
+        prof_a, prof_b = gold.signal_profiles()
+        self.assertEqual(prof_a.profile_id, "A-INTRADAY")
+        self.assertEqual(prof_a.risk_reward, 2.0)
+        self.assertEqual(prof_a.session_end, "16:00")
+        self.assertEqual(prof_a.eod_close_utc, "21:30")
+        self.assertEqual(prof_a.htf_filter, "h1_ema20_50_200")
+        self.assertEqual(prof_b.profile_id, "B-SWING")
+        self.assertEqual(prof_b.risk_reward, 3.0)
+        self.assertEqual(prof_b.session_end, "20:00")
+        self.assertIsNone(prof_b.eod_close_utc)
+        self.assertEqual(prof_b.htf_filter, "h1_ema20_50_200")
 
         us500 = profiles["US500"]
         self.assertEqual(us500.binance_symbol, "SPYUSDT")
@@ -892,20 +913,20 @@ class StrategyEngineV030Tests(unittest.TestCase):
             is_closed=True,
         )
 
-        # H1: 65 zamkniętych świec wzrostowych przed target_last_time + 1 NIEZAMKNIĘTA świeca spadkowa (test zero lookahead)
-        h1_start = (target_last_time - (target_last_time % 3600)) - 65 * 3600
+        # H1: 250 zamkniętych świec wzrostowych przed target_last_time + 1 NIEZAMKNIĘTA świeca spadkowa (test zero lookahead)
+        h1_start = (target_last_time - (target_last_time % 3600)) - 250 * 3600
         h1_candles = [
             Candle(
                 time=h1_start + i * 3600,
-                open=round(2500.0 + i * 1.5, 2),
-                high=round(2501.0 + i * 1.5, 2),
-                low=round(2499.5 + i * 1.5, 2),
-                close=round(2500.8 + i * 1.5, 2),
+                open=round(2300.0 + i * 1.2, 2),
+                high=round(2301.0 + i * 1.2, 2),
+                low=round(2299.5 + i * 1.2, 2),
+                close=round(2300.8 + i * 1.2, 2),
                 volume=1000.0,
                 spread=0.2,
                 is_closed=True,
             )
-            for i in range(65)
+            for i in range(250)
         ]
         # Bieżąca niezamknięta świeca H1 (15:00 UTC) mocno spada — musi zostać zignorowana!
         h1_candles.append(
@@ -952,18 +973,25 @@ class StrategyEngineV030Tests(unittest.TestCase):
         engine._build_feed = lambda _mode, _tf: fake_feed  # type: ignore[method-assign]
 
         asyncio.run(engine.initialize())
-        self.assertTrue(fake_feed.h1_counts and fake_feed.h1_counts[0] >= 60)
+        self.assertTrue(fake_feed.h1_counts and fake_feed.h1_counts[0] >= 250)
 
         updates, changed_signals = asyncio.run(engine.step_all())
         self.assertEqual(len(updates), 3)
 
-        # GOLD (signals_enabled=True, htf_filter=h1_ema20_50) generuje BUY z rr=3.0 i sl_pct/tp_pct
+        # GOLD (Dual-Profile A-INTRADAY + B-SWING, htf_filter=h1_ema20_50_200) generuje oba sygnały BUY (RR=2.0 i RR=3.0)
         gold_signals = [s for s in changed_signals if s.symbol == "GOLD"]
-        self.assertEqual(len(gold_signals), 1)
-        self.assertEqual(gold_signals[0].signal, "BUY")
-        self.assertEqual(gold_signals[0].risk_reward, 3.0)
-        self.assertGreater(gold_signals[0].sl_pct, 0.0)
-        self.assertGreater(gold_signals[0].tp_pct, 0.0)
+        self.assertEqual(len(gold_signals), 2)
+        by_pid = {s.profile_id: s for s in gold_signals}
+        self.assertEqual(set(by_pid.keys()), {"A-INTRADAY", "B-SWING"})
+        self.assertEqual(by_pid["A-INTRADAY"].signal, "BUY")
+        self.assertEqual(by_pid["A-INTRADAY"].risk_reward, 2.0)
+        self.assertEqual(by_pid["A-INTRADAY"].eod_close_utc, "21:30")
+        self.assertEqual(by_pid["B-SWING"].signal, "BUY")
+        self.assertEqual(by_pid["B-SWING"].risk_reward, 3.0)
+        self.assertIsNone(by_pid["B-SWING"].eod_close_utc)
+        for gs in gold_signals:
+            self.assertGreater(gs.sl_pct, 0.0)
+            self.assertGreater(gs.tp_pct, 0.0)
 
         # US500 i US100 (signals_enabled=False): brak sygnałów w SignalTracker, ale reżim i wskaźniki działają
         self.assertEqual([s for s in changed_signals if s.symbol in ("US500", "US100")], [])
@@ -1045,6 +1073,1093 @@ class StrategyEngineV030Tests(unittest.TestCase):
         updates, changed = asyncio.run(engine.step_all())
         self.assertEqual(len(updates), 3)
         self.assertEqual([s for s in changed if s.symbol in ("US500", "US100")], [])
+
+
+class EmailNotifierTests(unittest.TestCase):
+    @staticmethod
+    def _sample_email_settings(
+        *,
+        enabled: bool = True,
+        smtp_port: int = 465,
+        max_per_day: int = 20,
+        notify_close: bool = False,
+        password: str = "abcd-efgh-ijkl-mnop",
+    ) -> EmailSettings:
+        return EmailSettings(
+            enabled=enabled,
+            smtp_host="smtp.gmail.com",
+            smtp_port=smtp_port,
+            smtp_user="sender@gmail.com",
+            smtp_app_password=password,
+            email_to="alerts+gabtrade@gmail.com",
+            max_per_day=max_per_day,
+            notify_close=notify_close,
+        )
+
+    def test_format_signal_email_subject_and_xstation_distances(self) -> None:
+        notifier = EmailNotifier(self._sample_email_settings())
+        gold = MarketProfile(
+            symbol="GOLD",
+            digits=2,
+            risk_reward=3.0,
+            sl_atr_mult=2.25,
+            htf_filter="h1_ema20_50",
+            signals_enabled=True,
+        )
+        sig = SignalLogEntry(
+            id="GOLD-1796742000-BUY",
+            time=1_796_742_000,  # 2026-12-08 15:00 UTC -> 16:00 CET (Europe/Warsaw)
+            symbol="GOLD",
+            strategy="PullbackStrategy",
+            signal="BUY",
+            entry=2650.0,
+            stop_loss=2640.0,  # dist 10.00 -> 0.38%
+            take_profit=2680.0,  # dist 30.00 -> 1.13%
+            risk_reward=3.0,
+            confidence=0.82,
+            reason="Odbicie wzrostowe po cofnięciu do EMA20",
+            sl_pct=0.38,
+            tp_pct=1.13,
+        )
+
+        msg = notifier.format_signal_email(sig, gold, htf_bias="UP", timeframe="M15")
+        self.assertEqual(
+            msg["Subject"],
+            "[GABTRADE] GOLD BUY (M15 | H1:UP) | SL -0.38% | TP +1.13%",
+        )
+        self.assertEqual(msg["From"], "sender@gmail.com")
+        self.assertEqual(msg["To"], "alerts+gabtrade@gmail.com")
+
+        plain = msg.get_body(preferencelist=("plain",)).get_content()
+        html_part = msg.get_body(preferencelist=("html",)).get_content()
+        for text in (plain, html_part):
+            self.assertIn("-0.38% (10.00)", text)
+            self.assertIn("+1.13% (30.00)", text)
+            self.assertIn("2650.00", text)
+            self.assertIn("2640.00", text)
+            self.assertIn("2680.00", text)
+            self.assertIn("16:00", text)
+            self.assertIn("H1:UP" if "H1:UP" in text else "UP", text)
+
+    def test_notify_signal_deduplication_daily_limit_and_smtp_ports(self) -> None:
+        import asyncio
+        from datetime import date, timedelta
+        from unittest.mock import MagicMock, patch
+
+        current_day = [date(2026, 12, 9)]
+        settings = self._sample_email_settings(smtp_port=465, max_per_day=2)
+        notifier = EmailNotifier(settings, utc_date_provider=lambda: current_day[0])
+        gold = MarketProfile(symbol="GOLD", digits=2, risk_reward=3.0, signals_enabled=True)
+
+        def make_sig(ts: int) -> SignalLogEntry:
+            return SignalLogEntry(
+                id=f"GOLD-{ts}-BUY",
+                time=ts,
+                symbol="GOLD",
+                strategy="PullbackStrategy",
+                signal="BUY",
+                entry=2650.0,
+                stop_loss=2640.0,
+                take_profit=2680.0,
+                risk_reward=3.0,
+                confidence=0.8,
+                reason="test",
+                sl_pct=0.38,
+                tp_pct=1.13,
+            )
+
+        with patch("engine.email_notifier.smtplib.SMTP_SSL") as mock_ssl:
+            smtp_inst = MagicMock()
+            mock_ssl.return_value.__enter__.return_value = smtp_inst
+
+            # 1. Wysyłka ok i deduplikacja identycznego sygnału
+            self.assertTrue(
+                asyncio.run(notifier.notify_signal(make_sig(100), gold, "UP", "M15"))
+            )
+            self.assertFalse(
+                asyncio.run(notifier.notify_signal(make_sig(100), gold, "UP", "M15"))
+            )
+            self.assertEqual(smtp_inst.send_message.call_count, 1)
+            self.assertEqual(notifier.get_status()["sent_today"], 1)
+
+            # 2. Drugi sygnał mieści się w limicie 2/dzień, trzeci zostaje zablokowany
+            self.assertTrue(
+                asyncio.run(notifier.notify_signal(make_sig(200), gold, "UP", "M15"))
+            )
+            self.assertFalse(
+                asyncio.run(notifier.notify_signal(make_sig(300), gold, "UP", "M15"))
+            )
+            self.assertEqual(smtp_inst.send_message.call_count, 2)
+            self.assertEqual(notifier.get_status()["sent_today"], 2)
+
+            # 3. Reset limitu po zmianie daty UTC
+            current_day[0] = current_day[0] + timedelta(days=1)
+            self.assertEqual(notifier.get_status()["sent_today"], 0)
+            self.assertTrue(
+                asyncio.run(notifier.notify_signal(make_sig(400), gold, "UP", "M15"))
+            )
+            self.assertEqual(smtp_inst.send_message.call_count, 3)
+
+        # Port 587 -> STARTTLS
+        notifier_587 = EmailNotifier(self._sample_email_settings(smtp_port=587))
+        with patch("engine.email_notifier.smtplib.SMTP") as mock_smtp:
+            smtp_587 = MagicMock()
+            mock_smtp.return_value.__enter__.return_value = smtp_587
+            self.assertTrue(
+                asyncio.run(notifier_587.notify_signal(make_sig(500), gold, "UP", "M15"))
+            )
+            smtp_587.starttls.assert_called_once()
+            smtp_587.login.assert_called_once_with("sender@gmail.com", "abcd-efgh-ijkl-mnop")
+
+    def test_send_test_email_cooldown_and_no_secret_leak(self) -> None:
+        import asyncio
+        import json
+        from unittest.mock import MagicMock, patch
+
+        secret = "super-secret-16ch"
+        settings = self._sample_email_settings(password=secret)
+        now_mono = [100.0]
+        notifier = EmailNotifier(settings, monotonic_provider=lambda: now_mono[0])
+
+        # Brak sekretu w repr i statusie
+        self.assertNotIn(secret, repr(settings))
+        status_json = json.dumps(notifier.get_status())
+        self.assertNotIn(secret, status_json)
+
+        with patch("engine.email_notifier.smtplib.SMTP_SSL") as mock_ssl:
+            smtp_inst = MagicMock()
+            mock_ssl.return_value.__enter__.return_value = smtp_inst
+
+            asyncio.run(notifier.send_test_email())
+            sent_msg = smtp_inst.send_message.call_args[0][0]
+            self.assertEqual(
+                sent_msg["Subject"],
+                "[GABTRADE] TEST — konfiguracja alertow OK",
+            )
+
+            # Ponowna próba przed upływem 15s -> EmailCooldownError
+            now_mono[0] = 105.0
+            with self.assertRaises(EmailCooldownError):
+                asyncio.run(notifier.send_test_email())
+
+            # Po 15s ponownie dozwolone, a wyjątek SMTP nie może ujawnić hasła w logach ani błędzie
+            now_mono[0] = 116.0
+            smtp_inst.login.side_effect = RuntimeError(f"Auth failed with {secret}")
+            with self.assertLogs("gabtrade.email", level="WARNING") as cm:
+                with self.assertRaises(EmailSendError) as err_ctx:
+                    asyncio.run(notifier.send_test_email())
+
+            self.assertNotIn(secret, str(err_ctx.exception))
+            self.assertNotIn(secret, "\n".join(cm.output))
+
+        disabled_notifier = EmailNotifier(self._sample_email_settings(enabled=False))
+        with self.assertRaises(EmailNotConfiguredError):
+            asyncio.run(disabled_notifier.send_test_email())
+
+    def test_strategy_engine_blocks_email_in_replay_warmup_and_preview_markets(self) -> None:
+        import asyncio
+        from unittest.mock import MagicMock, patch
+
+        t0 = 1_796_720_400
+        base_m15: list[Candle] = []
+        price = 2600.0
+        for i in range(250):
+            open_p = price
+            close_p = price + (0.6 if i % 4 != 3 else -0.4)
+            base_m15.append(
+                Candle(
+                    time=t0 + i * 900,
+                    open=round(open_p, 2),
+                    high=round(max(open_p, close_p) + 0.3, 2),
+                    low=round(min(open_p, close_p) - 0.3, 2),
+                    close=round(close_p, 2),
+                    volume=200.0,
+                    spread=0.1,
+                    is_closed=True,
+                )
+            )
+            price = close_p
+
+        ema20_val = ema_series([c.close for c in base_m15], 20)[-1]
+        target_last_time = 1_796_742_000
+        shift = (target_last_time - 900) - base_m15[-1].time
+        warmup_m15 = [
+            Candle(
+                time=c.time + shift,
+                open=c.open,
+                high=c.high,
+                low=c.low,
+                close=c.close,
+                volume=c.volume,
+                spread=c.spread,
+                is_closed=True,
+            )
+            for c in base_m15
+        ]
+        pullback_m15 = Candle(
+            time=target_last_time,
+            open=round(ema20_val + 0.1, 2),
+            high=round(ema20_val + 0.5, 2),
+            low=round(ema20_val - 0.1, 2),
+            close=round(ema20_val + 0.4, 2),
+            volume=200.0,
+            spread=0.1,
+            is_closed=True,
+        )
+        h1_start = (target_last_time - (target_last_time % 3600)) - 250 * 3600
+        h1_candles = [
+            Candle(
+                time=h1_start + i * 3600,
+                open=round(2300.0 + i * 1.2, 2),
+                high=round(2301.0 + i * 1.2, 2),
+                low=round(2299.5 + i * 1.2, 2),
+                close=round(2300.8 + i * 1.2, 2),
+                volume=1000.0,
+                spread=0.2,
+                is_closed=True,
+            )
+            for i in range(250)
+        ]
+
+        class LiveFakeFeed:
+            mode = "binance"
+            timeframe = "M15"
+            poll_interval_sec = 3.0
+
+            def __init__(self, include_pullback_in_warmup: bool) -> None:
+                self._include_pullback = include_pullback_in_warmup
+
+            async def fetch_initial_history(
+                self, symbol: str, count: int = 150, timeframe: str | None = None
+            ) -> list[Candle]:
+                if timeframe == "H1":
+                    return list(h1_candles)
+                return list(warmup_m15 + ([pullback_m15] if self._include_pullback else []))
+
+            async def fetch_latest(
+                self, symbol: str, timeframe: str | None = None
+            ) -> list[Candle]:
+                if timeframe == "H1":
+                    return [h1_candles[-1]]
+                return [pullback_m15]
+
+        settings = self._sample_email_settings()
+        with patch("engine.email_notifier.smtplib.SMTP_SSL") as mock_ssl:
+            smtp_inst = MagicMock()
+            mock_ssl.return_value.__enter__.return_value = smtp_inst
+
+            # 1. Tryb replay -> twarda blokada wysyłki e-mail
+            replay_notifier = EmailNotifier(settings)
+            replay_engine = StrategyEngine(
+                config_path=get_resource_path("config/markets.yaml"),
+                feed_mode="replay",
+                email_notifier=replay_notifier,
+            )
+            asyncio.run(replay_engine.initialize())
+            asyncio.run(replay_engine.step_all())
+            self.assertEqual(smtp_inst.send_message.call_count, 0)
+
+            # 2. Warmup w trybie live -> brak e-maila dla historycznego pullbacku z warmupu
+            warmup_notifier = EmailNotifier(settings)
+            warmup_engine = StrategyEngine(
+                config_path=get_resource_path("config/markets.yaml"),
+                feed_mode="binance",
+                email_notifier=warmup_notifier,
+            )
+            warmup_engine._build_feed = lambda _m, _tf: LiveFakeFeed(True)  # type: ignore[method-assign]
+            asyncio.run(warmup_engine.initialize())
+            self.assertEqual(smtp_inst.send_message.call_count, 0)
+
+            # 3. Nowy sygnał live po warmupie -> e-mail wyłącznie dla GOLD (signals_enabled=True),
+            # nigdy dla US500/US100 (signals_enabled=False)
+            live_notifier = EmailNotifier(settings)
+            live_engine = StrategyEngine(
+                config_path=get_resource_path("config/markets.yaml"),
+                feed_mode="binance",
+                email_notifier=live_notifier,
+            )
+            live_engine._build_feed = lambda _m, _tf: LiveFakeFeed(False)  # type: ignore[method-assign]
+            asyncio.run(live_engine.initialize())
+            self.assertEqual(smtp_inst.send_message.call_count, 0)
+
+            asyncio.run(live_engine.step_all())
+            self.assertEqual(smtp_inst.send_message.call_count, 1)
+            sent_msg = smtp_inst.send_message.call_args[0][0]
+            self.assertEqual(
+                sent_msg["Subject"],
+                "[GABTRADE][A+B] GOLD BUY (M15 | H1:UP)",
+            )
+
+
+class BacktestDurationAndIntradayTests(unittest.TestCase):
+    def test_count_overnight_rollovers_22_utc(self) -> None:
+        from datetime import datetime, timezone
+
+        def ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
+            return int(datetime(year, month, day, hour, minute, tzinfo=timezone.utc).timestamp())
+
+        # Intraday bez przekroczenia 22:00 UTC
+        self.assertEqual(
+            count_overnight_rollovers(ts(2026, 12, 2, 8, 0), ts(2026, 12, 2, 19, 45)),
+            0,
+        )
+        # Jedno przekroczenie 22:00 UTC
+        self.assertEqual(
+            count_overnight_rollovers(ts(2026, 12, 2, 17, 45), ts(2026, 12, 3, 14, 15)),
+            1,
+        )
+        # Przypadki brzegowe wokół 22:00 UTC
+        self.assertEqual(
+            count_overnight_rollovers(ts(2026, 12, 2, 21, 45), ts(2026, 12, 2, 22, 0)),
+            1,
+        )
+        self.assertEqual(
+            count_overnight_rollovers(ts(2026, 12, 2, 22, 0), ts(2026, 12, 2, 22, 15)),
+            0,
+        )
+        self.assertEqual(
+            count_overnight_rollovers(ts(2026, 12, 2, 22, 15), ts(2026, 12, 3, 21, 45)),
+            0,
+        )
+        # Wielodniowe przetrzymanie (3 noce)
+        self.assertEqual(
+            count_overnight_rollovers(ts(2026, 12, 2, 10, 0), ts(2026, 12, 5, 10, 0)),
+            3,
+        )
+
+    def test_compute_trade_breakdown_stats_duration_intraday_and_direction(self) -> None:
+        from datetime import datetime, timezone
+
+        t0 = int(datetime(2026, 12, 2, 8, 0, tzinfo=timezone.utc).timestamp())
+
+        def mk_trade(
+            tid: str,
+            side: str,
+            outcome: str,
+            pnl_r: float,
+            open_h: float,
+            close_h: float,
+        ) -> SignalLogEntry:
+            open_ts = t0 + int(open_h * 3600)
+            close_ts = t0 + int(close_h * 3600)
+            nights = count_overnight_rollovers(open_ts, close_ts)
+            return SignalLogEntry(
+                id=tid,
+                time=open_ts,
+                symbol="GOLD",
+                strategy="PullbackStrategy",
+                signal=side,  # type: ignore[arg-type]
+                entry=2600.0,
+                stop_loss=2590.0 if side == "BUY" else 2610.0,
+                take_profit=2630.0 if side == "BUY" else 2570.0,
+                risk_reward=3.0,
+                confidence=0.8,
+                reason="test",
+                outcome=outcome,  # type: ignore[arg-type]
+                exit_price=2630.0,
+                resolved_time=close_ts,
+                closed_at=close_ts,
+                duration_hours=(close_ts - open_ts) / 3600.0,
+                overnight_nights=nights,
+                pnl_points=10.0 * pnl_r,
+                pnl_r=pnl_r,
+            )
+
+        trades = [
+            # Intraday WIN BUY (08:00 -> 10:00, 2.0h, 0 nocy)
+            mk_trade("1", "BUY", "WIN", 3.0, 0.0, 2.0),
+            # Intraday LOSS BUY (11:00 -> 12:00, 1.0h, 0 nocy)
+            mk_trade("2", "BUY", "LOSS", -1.0, 3.0, 4.0),
+            # Overnight WIN SELL (17:00 -> +1d 13:00, 20.0h, 1 noc)
+            mk_trade("3", "SELL", "WIN", 3.0, 9.0, 29.0),
+            # Overnight WIN SELL (18:00 -> +2d 18:00, 48.0h, 2 noce)
+            mk_trade("4", "SELL", "WIN", 3.0, 10.0, 58.0),
+            # Overnight LOSS BUY (18:00 -> +1d 12:00, 18.0h, 1 noc)
+            mk_trade("5", "BUY", "LOSS", -1.0, 10.0, 28.0),
+        ]
+
+        stats = compute_trade_breakdown_stats(trades)
+        self.assertEqual(stats.total, 5)
+
+        # WIN durations: [2.0, 20.0, 48.0]
+        self.assertEqual(stats.win_duration.count, 3)
+        self.assertAlmostEqual(stats.win_duration.median_hours or 0.0, 20.0, places=4)
+        self.assertAlmostEqual(stats.win_duration.mean_hours or 0.0, 70.0 / 3.0, places=4)
+        self.assertAlmostEqual(stats.win_duration.max_hours or 0.0, 48.0, places=4)
+
+        # LOSS durations: [1.0, 18.0]
+        self.assertEqual(stats.loss_duration.count, 2)
+        self.assertAlmostEqual(stats.loss_duration.median_hours or 0.0, 9.5, places=4)
+        self.assertAlmostEqual(stats.loss_duration.mean_hours or 0.0, 9.5, places=4)
+        self.assertAlmostEqual(stats.loss_duration.max_hours or 0.0, 18.0, places=4)
+
+        # Intraday (0 nocy): 2 trades (1 WIN, 1 LOSS) -> WR 50.0%, +2.00R
+        self.assertEqual(stats.intraday.count, 2)
+        self.assertAlmostEqual(stats.intraday.win_rate, 50.0, places=2)
+        self.assertAlmostEqual(stats.intraday.total_r, 2.0, places=4)
+
+        # Overnight (>=1 noc): 3 trades (2 WIN, 1 LOSS) -> WR 66.7%, +5.00R
+        self.assertEqual(stats.overnight.count, 3)
+        self.assertAlmostEqual(stats.overnight.win_rate, 200.0 / 3.0, places=2)
+        self.assertAlmostEqual(stats.overnight.total_r, 5.0, places=4)
+
+        # BUY: 3 trades (1 WIN, 2 LOSS) -> WR 33.3%, +1.00R, 1 noc
+        self.assertEqual(stats.buy.count, 3)
+        self.assertAlmostEqual(stats.buy.win_rate, 100.0 / 3.0, places=2)
+        self.assertAlmostEqual(stats.buy.total_r, 1.0, places=4)
+        self.assertEqual(stats.buy.nights, 1)
+
+        # SELL: 2 trades (2 WIN) -> WR 100.0%, +6.00R, 3 noce
+        self.assertEqual(stats.sell.count, 2)
+        self.assertAlmostEqual(stats.sell.win_rate, 100.0, places=2)
+        self.assertAlmostEqual(stats.sell.total_r, 6.0, places=4)
+        self.assertEqual(stats.sell.nights, 3)
+
+    def test_max_hold_hours_closes_at_candle_close_with_spread_and_fee_without_breaking_sl_tp(
+        self,
+    ) -> None:
+        import contextlib
+        import io
+        from datetime import datetime, timezone
+
+        profile = MarketProfile(symbol="BTC", max_spread=25.0, digits=2, risk_reward=3.0)
+        t0 = int(datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc).timestamp())
+
+        def bar(idx: int, open_p: float, high_p: float, low_p: float, close_p: float, spread: float = 0.2) -> Candle:
+            return Candle(
+                time=t0 + idx * 900,
+                open=round(open_p, 2),
+                high=round(high_p, 2),
+                low=round(low_p, 2),
+                close=round(close_p, 2),
+                volume=200.0,
+                spread=spread,
+                is_closed=True,
+            )
+
+        candles: list[Candle] = []
+        price = 100.0
+        for i in range(249):
+            open_p = price
+            close_p = price + (0.6 if i % 4 != 3 else -0.4)
+            candles.append(bar(i, open_p, max(open_p, close_p) + 0.3, min(open_p, close_p) - 0.3, close_p, spread=0.1))
+            price = close_p
+
+        ema20_val = ema_series([c.close for c in candles], 20)[-1]
+        pullback = bar(249, ema20_val + 0.1, ema20_val + 0.5, ema20_val - 0.1, ema20_val + 0.4, spread=0.2)
+        entry_est = round(pullback.close + 0.1, 2)
+
+        # Kolejne świece M15 nie dotykają SL ani TP (oscylują lekko powyżej entry)
+        # idx=253 jest 4 * 900s = 1.0h po pullback (idx=249)
+        hold_bars = [
+            bar(250, entry_est, entry_est + 0.5, entry_est - 0.2, entry_est + 0.3, spread=0.2),
+            bar(251, entry_est + 0.3, entry_est + 0.6, entry_est - 0.1, entry_est + 0.4, spread=0.2),
+            bar(252, entry_est + 0.4, entry_est + 0.7, entry_est, entry_est + 0.5, spread=0.2),
+            bar(253, entry_est + 0.5, entry_est + 1.1, entry_est + 0.2, entry_est + 1.0, spread=0.2),
+        ]
+        seq = candles + [pullback] + hold_bars
+
+        # Bez limitu czasu pozycja pozostaje OPEN
+        res_no_cap = run_symbol_backtest(profile, seq, "PullbackStrategy", max_hold_hours=0.0)
+        self.assertEqual(res_no_cap.closed_signals, [])
+        self.assertIsNotNone(res_no_cap.open_signal)
+
+        # Z max_hold_hours=1.0 zamyka się po 1.0h (idx=253) po close - half_spread + opłata
+        res_cap = run_symbol_backtest(
+            profile, seq, "PullbackStrategy", fee_bps=2.0, max_hold_hours=1.0
+        )
+        self.assertIsNone(res_cap.open_signal)
+        self.assertEqual(len(res_cap.closed_signals), 1)
+        sig = res_cap.closed_signals[0]
+        self.assertTrue(sig.is_time_exit)
+        self.assertEqual(sig.outcome, "WIN")
+        self.assertEqual(sig.closed_at, hold_bars[-1].time)
+        self.assertEqual(sig.resolved_time, hold_bars[-1].time)
+        self.assertAlmostEqual(sig.duration_hours or 0.0, 1.0, places=4)
+        self.assertEqual(sig.overnight_nights, 0)
+        expected_exit = round(hold_bars[-1].close - 0.1, 2)
+        self.assertEqual(sig.exit_price, expected_exit)
+        risk_pts = abs(sig.entry - sig.stop_loss)
+        expected_r = round(((expected_exit - sig.entry) / risk_pts) - ((sig.entry * 4.0 / 10_000.0) / risk_pts), 4)
+        self.assertAlmostEqual(sig.pnl_r or 0.0, expected_r, places=4)
+
+        # Jeśli na świecy timeoutu najpierw uderza SL, to SL ma pierwszeństwo przed zamknięciem czasowym
+        sl_on_timeout_bar = bar(253, entry_est, entry_est + 0.5, sig.stop_loss - 2.0, entry_est + 1.0, spread=0.2)
+        seq_sl = candles + [pullback] + hold_bars[:3] + [sl_on_timeout_bar]
+        res_sl_first = run_symbol_backtest(
+            profile, seq_sl, "PullbackStrategy", max_hold_hours=1.0
+        )
+        self.assertEqual(len(res_sl_first.closed_signals), 1)
+        sl_sig = res_sl_first.closed_signals[0]
+        self.assertFalse(sl_sig.is_time_exit)
+        self.assertEqual(sl_sig.outcome, "LOSS")
+        self.assertEqual(sl_sig.pnl_r, -1.0)
+        self.assertAlmostEqual(sl_sig.duration_hours or 0.0, 1.0, places=4)
+
+        # Weryfikacja raportu tekstowego (--show-trades + blok statystyk)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            print_report([res_cap], "M15", 1, "PullbackStrategy", show_trades=5)
+        report_out = buf.getvalue()
+        self.assertIn("Intraday (0 nocy):", report_out)
+        self.assertIn("Overnight (>=1 n.):", report_out)
+        self.assertIn("Kierunek BUY:", report_out)
+        self.assertIn("Kierunek SELL:", report_out)
+        self.assertIn("(1.0h)", report_out)
+        self.assertIn("[TIME]", report_out)
+
+    def test_slow_htf_filters_ema200_and_zero_lookahead(self) -> None:
+        from backtesting.htf import compute_h1_bias_series
+
+        t0 = 1_700_002_800  # Wielokrotność 3600s
+        h1_candles: list[Candle] = []
+        # 210 świec silnego trendu spadkowego -> EMA20 < EMA50 < EMA200, close < EMA200
+        for i in range(210):
+            close_p = 500.0 - i * 1.0
+            h1_candles.append(
+                Candle(
+                    time=t0 + i * 3600,
+                    open=close_p + 0.5,
+                    high=close_p + 0.8,
+                    low=close_p - 0.5,
+                    close=close_p,
+                    volume=1000.0,
+                    spread=0.1,
+                )
+            )
+        # Krótka korekta wzrostowa (25 świec): EMA20 > EMA50, ale close wciąż poniżej EMA200!
+        base = h1_candles[-1].close
+        for j in range(25):
+            close_p = base + (j + 1) * 1.5
+            h1_candles.append(
+                Candle(
+                    time=t0 + (210 + j) * 3600,
+                    open=close_p - 0.5,
+                    high=close_p + 0.5,
+                    low=close_p - 0.8,
+                    close=close_p,
+                    volume=1000.0,
+                    spread=0.1,
+                )
+            )
+
+        series_200 = compute_h1_bias_series(h1_candles, "h1_ema200")
+        series_50_200 = compute_h1_bias_series(h1_candles, "h1_ema50_200")
+        series_20_50_200 = compute_h1_bias_series(h1_candles, "h1_ema20_50_200")
+
+        # Przed 200. świecą H1 wszystkie warianty EMA200 zwracają NEUTRAL
+        self.assertTrue(all(b == "NEUTRAL" for b in series_200[:199]))
+        self.assertTrue(all(b == "NEUTRAL" for b in series_50_200[:199]))
+        self.assertTrue(all(b == "NEUTRAL" for b in series_20_50_200[:199]))
+
+        # Na końcu fazy spadkowej (idx=209): wszystkie zwracają DOWN
+        self.assertEqual(series_200[209], "DOWN")
+        self.assertEqual(series_50_200[209], "DOWN")
+        self.assertEqual(series_20_50_200[209], "DOWN")
+
+        # Podczas krótkiej korekty (idx=-1): EMA20 > EMA50, ale close < EMA200 -> h1_ema20_50_200 daje NEUTRAL!
+        closes_all = [c.close for c in h1_candles]
+        self.assertGreater(ema_series(closes_all, 20)[-1], ema_series(closes_all, 50)[-1])
+        self.assertLess(closes_all[-1], ema_series(closes_all, 200)[-1])
+        self.assertEqual(series_200[-1], "DOWN")
+        self.assertEqual(series_50_200[-1], "DOWN")
+        self.assertEqual(series_20_50_200[-1], "NEUTRAL")
+
+        # Test zero lookahead: zmiana niezamkniętej świecy H1 #209 nie może wpłynąć na wcześniejszy M15
+        target_h1_open = h1_candles[209].time
+        m15_bars = [
+            Candle(time=target_h1_open + 1800, open=290.0, high=291.0, low=289.0, close=290.0, volume=50.0, spread=0.1),  # [30m, 45m) -> przed zamknięciem H1 #209
+            Candle(time=target_h1_open + 2700, open=290.0, high=291.0, low=289.0, close=290.0, volume=50.0, spread=0.1),  # [45m, 60m) -> dokładnie koniec H1 #209
+        ]
+        mutated_h1 = list(h1_candles)
+        mutated_h1[209] = Candle(
+            time=mutated_h1[209].time,
+            open=9999.0,
+            high=9999.0,
+            low=9999.0,
+            close=9999.0,
+            volume=1000.0,
+            spread=0.1,
+        )
+        orig_early = align_h1_biases_to_candles([m15_bars[0]], "M15", h1_candles, "h1_ema20_50_200")
+        mut_early = align_h1_biases_to_candles([m15_bars[0]], "M15", mutated_h1, "h1_ema20_50_200")
+        self.assertEqual(orig_early, mut_early)
+        self.assertEqual(
+            align_h1_biases_to_candles(m15_bars, "M15", h1_candles, "h1_ema20_50_200"),
+            ["DOWN", "DOWN"],
+        )
+        self.assertEqual(
+            align_h1_biases_to_candles(m15_bars, "M15", mutated_h1, "h1_ema20_50_200"),
+            ["DOWN", "UP"],
+        )
+
+    def test_eod_close_utc_guarantees_zero_nights_and_swap_bps_adjusts_pnl_r(self) -> None:
+        from datetime import datetime, timezone
+
+        profile = MarketProfile(
+            symbol="GOLD",
+            max_spread=25.0,
+            digits=2,
+            risk_reward=3.0,
+            sl_atr_mult=2.25,
+            atr_sl_multiplier=2.25,
+            timezone="UTC",
+            session_start="07:00",
+            session_end="20:00",
+            session_weekdays=(0, 1, 2, 3, 4),
+        )
+        # Ostatnia świeca warmup/pullback wypada w środę 2026-12-02 o 18:00 UTC
+        t_pullback = int(datetime(2026, 12, 2, 18, 0, tzinfo=timezone.utc).timestamp())
+        t_start = t_pullback - (249 * 900)
+
+        def mk_m15(ts: int, open_p: float, high_p: float, low_p: float, close_p: float, spread: float = 0.2) -> Candle:
+            return Candle(
+                time=ts,
+                open=round(open_p, 2),
+                high=round(high_p, 2),
+                low=round(low_p, 2),
+                close=round(close_p, 2),
+                volume=200.0,
+                spread=spread,
+                is_closed=True,
+            )
+
+        candles: list[Candle] = []
+        price = 2500.0
+        for i in range(249):
+            open_p = price
+            close_p = price + (0.6 if i % 4 != 3 else -0.4)
+            candles.append(
+                mk_m15(
+                    t_start + i * 900,
+                    open_p,
+                    max(open_p, close_p) + 0.3,
+                    min(open_p, close_p) - 0.3,
+                    close_p,
+                    spread=0.1,
+                )
+            )
+            price = close_p
+
+        ema20_val = ema_series([c.close for c in candles], 20)[-1]
+        pullback = mk_m15(t_pullback, ema20_val + 0.1, ema20_val + 0.5, ema20_val - 0.1, ema20_val + 0.4, spread=0.2)
+        entry_est = round(pullback.close + 0.1, 2)
+
+        # Świece co 30 min (dla zwięzłości) przez noc aż do 2026-12-04 02:00 UTC (2 noce 22:00 UTC)
+        # Cena pozostaje między SL a TP, aż osiąga TP dopiero 2026-12-04 00:00 UTC
+        after_bars: list[Candle] = []
+        curr_ts = t_pullback + 900
+        t_tp = int(datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc).timestamp())
+        while curr_ts < t_tp:
+            after_bars.append(
+                mk_m15(curr_ts, entry_est, entry_est + 0.6, entry_est - 0.2, entry_est + 0.5, spread=0.2)
+            )
+            curr_ts += 900
+        # Świeca wybijająca TP na 2026-12-04 00:00 UTC (przekroczone 2 noce: 12-02 22:00 i 12-03 22:00)
+        after_bars.append(
+            mk_m15(t_tp, entry_est + 0.5, entry_est + 200.0, entry_est, entry_est + 150.0, spread=0.2)
+        )
+        seq = candles + [pullback] + after_bars
+
+        # 1. --eod-close-utc 21:30 zamyka pozycję 2026-12-02 o 21:30 UTC (przed 22:00 UTC -> 0 nocy!)
+        res_eod = run_symbol_backtest(
+            profile,
+            seq,
+            "PullbackStrategy",
+            fee_bps=1.0,
+            eod_close_utc="21:30",
+            swap_bps_buy=5.0,
+        )
+        self.assertEqual(len(res_eod.closed_signals), 1)
+        eod_sig = res_eod.closed_signals[0]
+        self.assertTrue(eod_sig.is_time_exit)
+        self.assertEqual(
+            eod_sig.closed_at,
+            int(datetime(2026, 12, 2, 21, 30, tzinfo=timezone.utc).timestamp()),
+        )
+        self.assertEqual(eod_sig.overnight_nights, 0)
+
+        # 2. Bez EOD: pozycja przetrzymuje 2 noce (12-02 22:00 i 12-03 22:00) -> sprawdzamy --swap-bps-buy
+        res_no_swap = run_symbol_backtest(profile, seq, "PullbackStrategy", fee_bps=0.0)
+        res_pos_cost_swap = run_symbol_backtest(
+            profile, seq, "PullbackStrategy", fee_bps=0.0, swap_bps_buy=2.5, swap_bps_sell=-99.0
+        )
+        res_credit_swap = run_symbol_backtest(
+            profile, seq, "PullbackStrategy", fee_bps=0.0, swap_bps_buy=-1.5
+        )
+        self.assertEqual(len(res_no_swap.closed_signals), 1)
+        sig_base = res_no_swap.closed_signals[0]
+        sig_cost = res_pos_cost_swap.closed_signals[0]
+        sig_credit = res_credit_swap.closed_signals[0]
+
+        self.assertEqual(sig_base.signal, "BUY")
+        self.assertEqual(sig_base.overnight_nights, 2)
+        self.assertEqual(sig_base.pnl_r, 3.0)
+
+        risk_pts = abs(sig_base.entry - sig_base.stop_loss)
+        expected_cost_r = (sig_base.entry * (2 * 2.5 / 10_000.0)) / risk_pts
+        expected_credit_r = (sig_base.entry * (2 * -1.5 / 10_000.0)) / risk_pts
+        self.assertAlmostEqual(sig_cost.pnl_r or 0.0, round(3.0 - expected_cost_r, 4), places=4)
+        self.assertAlmostEqual(sig_credit.pnl_r or 0.0, round(3.0 - expected_credit_r, 4), places=4)
+        self.assertGreater(sig_credit.pnl_r or 0.0, 3.0)
+
+
+class DualProfileV032Tests(unittest.TestCase):
+    def test_h1_warmup_250_bars_and_independent_dual_trackers(self) -> None:
+        import asyncio
+        from datetime import datetime, timezone
+
+        # Wtorek 2026-12-08 17:00 UTC (po 16:00 UTC -> A-INTRADAY poza sesją, B-SWING w sesji!)
+        t_1700 = int(datetime(2026, 12, 8, 17, 0, tzinfo=timezone.utc).timestamp())
+        t_1400 = int(datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc).timestamp())
+        t_2130 = int(datetime(2026, 12, 8, 21, 30, tzinfo=timezone.utc).timestamp())
+        t_next_1000 = int(datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc).timestamp())
+
+        def make_uptrend_m15(end_ts: int, count: int = 250) -> list[Candle]:
+            bars: list[Candle] = []
+            price = 2500.0
+            start_ts = end_ts - (count * 900)
+            for i in range(count):
+                open_p = price
+                close_p = price + (0.6 if i % 4 != 3 else -0.4)
+                bars.append(
+                    Candle(
+                        time=start_ts + i * 900,
+                        open=round(open_p, 2),
+                        high=round(max(open_p, close_p) + 0.3, 2),
+                        low=round(min(open_p, close_p) - 0.3, 2),
+                        close=round(close_p, 2),
+                        volume=200.0,
+                        spread=0.1,
+                        is_closed=True,
+                    )
+                )
+                price = close_p
+            return bars
+
+        warmup_m15 = make_uptrend_m15(t_1400, count=250)
+        ema20_init = ema_series([c.close for c in warmup_m15], 20)[-1]
+
+        # 250 zamkniętych świec H1 w silnym trendzie wzrostowym -> h1_ema20_50_200 = UP od razu po starcie
+        h1_start = (t_1400 - (t_1400 % 3600)) - 255 * 3600
+        h1_candles = [
+            Candle(
+                time=h1_start + i * 3600,
+                open=round(2200.0 + i * 1.2, 2),
+                high=round(2201.0 + i * 1.2, 2),
+                low=round(2199.5 + i * 1.2, 2),
+                close=round(2200.8 + i * 1.2, 2),
+                volume=1000.0,
+                spread=0.2,
+                is_closed=True,
+            )
+            for i in range(260)
+        ]
+
+        latest_queue: list[list[Candle]] = []
+
+        class DualFeed:
+            mode = "binance"
+            timeframe = "M15"
+            poll_interval_sec = 3.0
+
+            def __init__(self) -> None:
+                self.h1_counts: list[int] = []
+
+            async def fetch_initial_history(
+                self, symbol: str, count: int = 150, timeframe: str | None = None
+            ) -> list[Candle]:
+                if timeframe == "H1":
+                    self.h1_counts.append(count)
+                    return list(h1_candles[:250])
+                return list(warmup_m15)
+
+            async def fetch_latest(
+                self, symbol: str, timeframe: str | None = None
+            ) -> list[Candle]:
+                if timeframe == "H1":
+                    return [h1_candles[-1]]
+                if symbol == "GOLD" and latest_queue:
+                    return latest_queue.pop(0)
+                return [warmup_m15[-1]]
+
+        engine = StrategyEngine(config_path=get_resource_path("config/markets.yaml"))
+        feed = DualFeed()
+        engine._build_feed = lambda _m, _tf: feed  # type: ignore[method-assign]
+
+        asyncio.run(engine.initialize())
+        self.assertTrue(feed.h1_counts and feed.h1_counts[0] >= 250)
+        self.assertEqual(engine.get_overview()["GOLD"]["htf_bias"], "UP")
+
+        # Krok 1 (14:00 UTC): oba profile otwierają BUY? Sprawdźmy najpierw 17:00 UTC (po 16:00 -> TYLKO B-SWING!)
+        pb_1700 = Candle(
+            time=t_1700,
+            open=round(ema20_init + 0.1, 2),
+            high=round(ema20_init + 0.5, 2),
+            low=round(ema20_init - 0.1, 2),
+            close=round(ema20_init + 0.4, 2),
+            volume=200.0,
+            spread=0.1,
+            is_closed=True,
+        )
+        latest_queue.append([pb_1700])
+        _, changed_1700 = asyncio.run(engine.step_all())
+        self.assertEqual(len(changed_1700), 1)
+        self.assertEqual(changed_1700[0].profile_id, "B-SWING")
+        self.assertEqual(changed_1700[0].risk_reward, 3.0)
+
+        # Krok 2 (następnego dnia o 10:00 UTC): B-SWING wciąż OPEN, ale A-INTRADAY (niezależny tracker!) otwiera BUY
+        # Budujemy łagodną konsolidację M15 (wzrost łączny ~1 pkt < TP B-SWING ~6.75 pkt)
+        mid_bars: list[Candle] = []
+        base_px = pb_1700.close
+        for k in range(1, 68):
+            ts_k = t_1700 + k * 900
+            if ts_k >= t_next_1000:
+                break
+            open_k = base_px
+            close_k = base_px + (0.08 if k % 2 == 0 else -0.05)
+            mid_bars.append(
+                Candle(
+                    time=ts_k,
+                    open=round(open_k, 2),
+                    high=round(max(open_k, close_k) + 0.15, 2),
+                    low=round(min(open_k, close_k) - 0.15, 2),
+                    close=round(close_k, 2),
+                    volume=200.0,
+                    spread=0.1,
+                    is_closed=True,
+                )
+            )
+            base_px = close_k
+
+        seq_before_10 = warmup_m15 + [pb_1700] + mid_bars
+        ema20_next = ema_series([c.close for c in seq_before_10], 20)[-1]
+        pb_next_1000 = Candle(
+            time=t_next_1000,
+            open=round(ema20_next + 0.05, 2),
+            high=round(ema20_next + 0.45, 2),
+            low=round(ema20_next - 0.1, 2),
+            close=round(ema20_next + 0.35, 2),
+            volume=200.0,
+            spread=0.1,
+            is_closed=True,
+        )
+        latest_queue.append(mid_bars + [pb_next_1000])
+        _, changed_next = asyncio.run(engine.step_all())
+
+        # B-SWING nadal jest OPEN w swoim trackerze, a mimo to A-INTRADAY otwiera własny sygnał BUY!
+        b_open_before_eod = engine._trackers["GOLD:B-SWING"].get_open_signal("GOLD")
+        self.assertIsNotNone(b_open_before_eod)
+        a_entries = [s for s in changed_next if s.profile_id == "A-INTRADAY"]
+        self.assertEqual(len(a_entries), 1)
+        self.assertEqual(a_entries[0].signal, "BUY")
+        self.assertEqual(a_entries[0].risk_reward, 2.0)
+
+        # Krok 3 (2026-12-09 21:30 UTC): zamyka się WYŁĄCZNIE A-INTRADAY (EOD 21:30 UTC), B-SWING nadal OPEN!
+        t_next_2130 = int(datetime(2026, 12, 9, 21, 30, tzinfo=timezone.utc).timestamp())
+        eod_bar = Candle(
+            time=t_next_2130,
+            open=round(pb_next_1000.close, 2),
+            high=round(pb_next_1000.close + 0.8, 2),
+            low=round(pb_next_1000.close - 0.2, 2),
+            close=round(pb_next_1000.close + 0.6, 2),
+            volume=200.0,
+            spread=0.1,
+            is_closed=True,
+        )
+        latest_queue.append([eod_bar])
+        _, changed_eod = asyncio.run(engine.step_all())
+        self.assertEqual(len(changed_eod), 1)
+        self.assertEqual(changed_eod[0].profile_id, "A-INTRADAY")
+        self.assertTrue(changed_eod[0].is_time_exit)
+        self.assertNotEqual(changed_eod[0].outcome, "OPEN")
+
+        # Weryfikacja w dzienniku: A-INTRADAY zamknięty, B-SWING nadal OPEN
+        log = engine.get_signal_log(limit=10)
+        log_by_pid = {item["profile_id"]: item for item in log}
+        self.assertNotEqual(log_by_pid["A-INTRADAY"]["outcome"], "OPEN")
+        self.assertEqual(log_by_pid["B-SWING"]["outcome"], "OPEN")
+        # Nieużywana zmienna t_2130 dla czytelności zakresu czasu
+        self.assertGreater(t_next_2130, t_2130)
+
+    def test_email_formats_single_a_single_b_combined_ab_dedup_and_no_glued_header(self) -> None:
+        import asyncio
+        from unittest.mock import MagicMock, patch
+
+        settings = EmailSettings(
+            enabled=True,
+            smtp_host="smtp.gmail.com",
+            smtp_port=465,
+            smtp_user="sender@gmail.com",
+            smtp_app_password="app-secret-password",
+            email_to="alerts@gmail.com",
+            max_per_day=20,
+        )
+        notifier = EmailNotifier(settings)
+        prof_a = MarketProfile(
+            symbol="GOLD",
+            digits=2,
+            risk_reward=2.0,
+            signals_enabled=True,
+            profile_id="A-INTRADAY",
+            profile_label="A — INTRADAY",
+            eod_close_utc="21:30",
+        )
+        prof_b = MarketProfile(
+            symbol="GOLD",
+            digits=2,
+            risk_reward=3.0,
+            signals_enabled=True,
+            profile_id="B-SWING",
+            profile_label="B — SWING",
+            eod_close_utc=None,
+        )
+
+        sig_a = SignalLogEntry(
+            id="GOLD-A-INTRADAY-1796742000-BUY",
+            time=1_796_742_000,
+            symbol="GOLD",
+            strategy="PullbackStrategy",
+            signal="BUY",
+            entry=2650.0,
+            stop_loss=2640.0,
+            take_profit=2670.0,
+            risk_reward=2.0,
+            confidence=0.82,
+            reason="Odbicie wzrostowe",
+            profile_id="A-INTRADAY",
+            profile_label="A — INTRADAY",
+            eod_close_utc="21:30",
+            sl_pct=0.38,
+            tp_pct=0.75,
+        )
+        sig_b = SignalLogEntry(
+            id="GOLD-B-SWING-1796742000-BUY",
+            time=1_796_742_000,
+            symbol="GOLD",
+            strategy="PullbackStrategy",
+            signal="BUY",
+            entry=2650.0,
+            stop_loss=2640.0,
+            take_profit=2680.0,
+            risk_reward=3.0,
+            confidence=0.82,
+            reason="Odbicie wzrostowe",
+            profile_id="B-SWING",
+            profile_label="B — SWING",
+            eod_close_utc=None,
+            sl_pct=0.38,
+            tp_pct=1.13,
+        )
+
+        # 1. Tylko Profil A
+        msg_a = notifier.format_signal_email(sig_a, prof_a, "UP", "M15")
+        self.assertEqual(msg_a["Subject"], "[GABTRADE][A-INTRADAY] GOLD BUY (M15 | H1:UP)")
+        plain_a = msg_a.get_body(preferencelist=("plain",)).get_content()
+        html_a = msg_a.get_body(preferencelist=("html",)).get_content()
+        self.assertIn(
+            "TYP: A — INTRADAY | Cel 1:2.00 | Zamknij najpóźniej o 21:30 UTC (0 nocy / bez swapu)",
+            plain_a,
+        )
+        self.assertIn("Zamknij najpóźniej o 21:30 UTC", html_a)
+        # Brak sklejonego BUYM15 w HTML (ani po usunięciu tagów HTML)
+        import re
+
+        stripped_a = re.sub(r"<[^>]+>", "", html_a)
+        self.assertNotIn("BUYM15", stripped_a)
+
+        # 2. Tylko Profil B
+        msg_b = notifier.format_signal_email(sig_b, prof_b, "DOWN", "M15")
+        self.assertEqual(msg_b["Subject"], "[GABTRADE][B-SWING] GOLD BUY (M15 | H1:DOWN)")
+        plain_b = msg_b.get_body(preferencelist=("plain",)).get_content()
+        html_b = msg_b.get_body(preferencelist=("html",)).get_content()
+        self.assertIn(
+            "TYP: B — SWING | Cel 1:3.00 | Horyzont 1–3 dni (możliwy overnight — sprawdź swap w xStation)",
+            plain_b,
+        )
+        self.assertIn("Horyzont 1–3 dni", html_b)
+
+        # 3. Zbiorczy A+B (1 wysyłka zamiast 2 + deduplikacja)
+        with patch("engine.email_notifier.smtplib.SMTP_SSL") as mock_ssl:
+            smtp_inst = MagicMock()
+            mock_ssl.return_value.__enter__.return_value = smtp_inst
+
+            sent_count = asyncio.run(
+                notifier.notify_signal_batch(
+                    [
+                        (sig_a, prof_a, "UP", "M15"),
+                        (sig_b, prof_b, "UP", "M15"),
+                    ]
+                )
+            )
+            self.assertEqual(sent_count, 1)
+            self.assertEqual(smtp_inst.send_message.call_count, 1)
+
+            combined_msg = smtp_inst.send_message.call_args[0][0]
+            self.assertEqual(
+                combined_msg["Subject"],
+                "[GABTRADE][A+B] GOLD BUY (M15 | H1:UP)",
+            )
+            plain_ab = combined_msg.get_body(preferencelist=("plain",)).get_content()
+            html_ab = combined_msg.get_body(preferencelist=("html",)).get_content()
+            self.assertIn("WARIANT A — INTRADAY", plain_ab)
+            self.assertIn("WARIANT B — SWING", plain_ab)
+            self.assertIn("+0.75%", plain_ab)
+            self.assertIn("+1.13%", plain_ab)
+            self.assertIn("WARIANT A — INTRADAY", html_ab)
+            self.assertIn("WARIANT B — SWING", html_ab)
+            self.assertNotIn("BUYM15", re.sub(r"<[^>]+>", "", html_ab))
+
+            # Ponowna wysyłka tego samego batcha A+B zostaje zdeduplikowana
+            dup_count = asyncio.run(
+                notifier.notify_signal_batch(
+                    [
+                        (sig_a, prof_a, "UP", "M15"),
+                        (sig_b, prof_b, "UP", "M15"),
+                    ]
+                )
+            )
+            self.assertEqual(dup_count, 0)
+            self.assertEqual(smtp_inst.send_message.call_count, 1)
+
+            # Deduplikacja per profil przy wysyłkach pojedynczych dla nowej świecy
+            sig_a2 = SignalLogEntry(
+                id="GOLD-A-INTRADAY-1796745600-BUY",
+                time=1_796_745_600,
+                symbol="GOLD",
+                strategy="PullbackStrategy",
+                signal="BUY",
+                entry=2655.0,
+                stop_loss=2645.0,
+                take_profit=2675.0,
+                risk_reward=2.0,
+                confidence=0.82,
+                reason="test",
+                profile_id="A-INTRADAY",
+                sl_pct=0.38,
+                tp_pct=0.75,
+            )
+            sig_b2 = SignalLogEntry(
+                id="GOLD-B-SWING-1796745600-BUY",
+                time=1_796_745_600,
+                symbol="GOLD",
+                strategy="PullbackStrategy",
+                signal="BUY",
+                entry=2655.0,
+                stop_loss=2645.0,
+                take_profit=2685.0,
+                risk_reward=3.0,
+                confidence=0.82,
+                reason="test",
+                profile_id="B-SWING",
+                sl_pct=0.38,
+                tp_pct=1.13,
+            )
+            self.assertTrue(asyncio.run(notifier.notify_signal(sig_a2, prof_a, "UP", "M15")))
+            self.assertFalse(asyncio.run(notifier.notify_signal(sig_a2, prof_a, "UP", "M15")))
+            # B-SWING dla tego samego timestampu nie jest blokowane przez A-INTRADAY
+            self.assertTrue(asyncio.run(notifier.notify_signal(sig_b2, prof_b, "UP", "M15")))
+            self.assertEqual(smtp_inst.send_message.call_count, 3)
 
 
 if __name__ == "__main__":

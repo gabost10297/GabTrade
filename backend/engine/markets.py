@@ -21,7 +21,47 @@ FALLBACK_PROFILES: dict[str, MarketProfile] = {
         session_end="20:00",
         session_weekdays=(0, 1, 2, 3, 4),
         signals_enabled=True,
-        htf_filter="h1_ema20_50",
+        htf_filter="h1_ema20_50_200",
+        profiles=(
+            MarketProfile(
+                "GOLD",
+                atr_sl_multiplier=2.25,
+                sl_atr_mult=2.25,
+                risk_reward=2.0,
+                max_spread=1.2,
+                digits=2,
+                timezone="UTC",
+                binance_symbol="XAUUSDT",
+                binance_market="futures",
+                session_start="07:00",
+                session_end="16:00",
+                session_weekdays=(0, 1, 2, 3, 4),
+                signals_enabled=True,
+                htf_filter="h1_ema20_50_200",
+                profile_id="A-INTRADAY",
+                profile_label="A — INTRADAY",
+                eod_close_utc="21:30",
+            ),
+            MarketProfile(
+                "GOLD",
+                atr_sl_multiplier=2.25,
+                sl_atr_mult=2.25,
+                risk_reward=3.0,
+                max_spread=1.2,
+                digits=2,
+                timezone="UTC",
+                binance_symbol="XAUUSDT",
+                binance_market="futures",
+                session_start="07:00",
+                session_end="20:00",
+                session_weekdays=(0, 1, 2, 3, 4),
+                signals_enabled=True,
+                htf_filter="h1_ema20_50_200",
+                profile_id="B-SWING",
+                profile_label="B — SWING",
+                eod_close_utc=None,
+            ),
+        ),
     ),
     "US500": MarketProfile(
         "US500",
@@ -152,6 +192,62 @@ def load_market_profiles(config_path: Path) -> dict[str, MarketProfile]:
         raw_htf = cfg.get("htf_filter", fallback.htf_filter)
         htf_filter = str(raw_htf).strip() if raw_htf else fallback.htf_filter
 
+        raw_subprofiles = cfg.get("profiles")
+        subprofiles: tuple[MarketProfile, ...] = ()
+        if isinstance(raw_subprofiles, list) and raw_subprofiles:
+            parsed_subs: list[MarketProfile] = []
+            for sub_cfg in raw_subprofiles:
+                if not isinstance(sub_cfg, dict):
+                    continue
+                sub_risk = sub_cfg.get("risk", {}) if isinstance(sub_cfg.get("risk"), dict) else {}
+                sub_sl_mult = sub_cfg.get(
+                    "sl_atr_mult",
+                    sub_cfg.get(
+                        "atr_sl_multiplier",
+                        sub_risk.get("sl_atr_mult", sl_atr_mult),
+                    ),
+                )
+                sub_rr = sub_cfg.get("rr", sub_cfg.get("risk_reward", sub_risk.get("rr", rr)))
+                sub_start = sub_cfg.get("session_start", session_start)
+                sub_end = sub_cfg.get("session_end", session_end)
+                sub_days = sub_cfg.get("session_weekdays", weekdays)
+                sub_weekdays = tuple(int(d) for d in sub_days) if sub_days else weekdays
+                sub_signals_enabled = bool(sub_cfg.get("signals_enabled", signals_enabled))
+                sub_raw_htf = sub_cfg.get("htf_filter", htf_filter)
+                sub_htf = str(sub_raw_htf).strip() if sub_raw_htf else htf_filter
+                raw_pid = sub_cfg.get("profile_id")
+                pid = str(raw_pid).strip() if raw_pid else None
+                raw_plabel = sub_cfg.get("label", sub_cfg.get("profile_label"))
+                plabel = str(raw_plabel).strip() if raw_plabel else pid
+                raw_eod = sub_cfg.get("eod_close_utc")
+                eod_close = str(raw_eod).strip() if raw_eod else None
+                parsed_subs.append(
+                    MarketProfile(
+                        symbol=symbol,
+                        atr_sl_multiplier=float(sub_sl_mult),
+                        sl_atr_mult=float(sub_sl_mult),
+                        risk_reward=float(sub_rr),
+                        max_spread=float(sub_cfg.get("max_spread", max_spread)),
+                        digits=int(sub_cfg.get("digits", digits)),
+                        timezone=str(sub_cfg.get("timezone", tz)),
+                        binance_symbol=str(sub_cfg.get("binance_symbol", binance_symbol)),
+                        binance_market="futures"
+                        if sub_cfg.get("binance_market", binance_market) == "futures"
+                        else "spot",
+                        session_start=str(sub_start) if sub_start else None,
+                        session_end=str(sub_end) if sub_end else None,
+                        session_weekdays=sub_weekdays,
+                        signals_enabled=sub_signals_enabled,
+                        htf_filter=sub_htf,
+                        profile_id=pid,
+                        profile_label=plabel,
+                        eod_close_utc=eod_close,
+                    )
+                )
+            subprofiles = tuple(parsed_subs)
+        elif fallback.profiles and not cfg:
+            subprofiles = fallback.profiles
+
         profiles[symbol] = MarketProfile(
             symbol=symbol,
             atr_sl_multiplier=float(sl_atr_mult),
@@ -167,6 +263,7 @@ def load_market_profiles(config_path: Path) -> dict[str, MarketProfile]:
             session_weekdays=weekdays,
             signals_enabled=signals_enabled,
             htf_filter=htf_filter,
+            profiles=subprofiles,
         )
 
     return profiles or dict(FALLBACK_PROFILES)

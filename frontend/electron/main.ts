@@ -86,6 +86,7 @@ ipcMain.handle("backend:config", (event) => {
 interface ValidatedSignalPayload {
   symbol: string;
   side: "BUY" | "SELL";
+  profileId?: string;
   entry: number;
   slPct?: number;
   tpPct?: number;
@@ -121,9 +122,15 @@ function validateSignalPayload(raw: unknown): ValidatedSignalPayload | null {
     return val;
   };
 
+  const rawProfileId = sanitizeSignalText(candidate.profileId, 24).toUpperCase();
+  const profileId = /^[A-Z0-9_-]{1,24}$/.test(rawProfileId)
+    ? rawProfileId
+    : undefined;
+
   return {
     symbol,
     side: candidate.side,
+    profileId,
     entry: candidate.entry,
     slPct: parsePct(candidate.slPct),
     tpPct: parsePct(candidate.tpPct),
@@ -141,8 +148,9 @@ ipcMain.handle("signal:notify", (event, rawPayload: unknown) => {
     return false;
   }
 
+  const profilePrefix = payload.profileId ? `[${payload.profileId}] ` : "";
   const title = sanitizeSignalText(
-    `GabTrade: ${payload.symbol} ${payload.side}`,
+    `GabTrade: ${profilePrefix}${payload.symbol} ${payload.side}`,
     64
   );
   const parts = [`Entry ${payload.entry.toFixed(2)}`];

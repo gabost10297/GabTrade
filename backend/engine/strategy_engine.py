@@ -9,6 +9,7 @@ from strategies import create_strategy
 from strategies.indicators import ema_series
 
 from .binance_feed import BinanceFeed
+from .email_notifier import EmailNotifier
 from .feed_base import TIMEFRAME_SECONDS, MarketFeed
 from .markets import is_in_session, load_market_profiles
 from .models import (
@@ -25,6 +26,8 @@ from .signal_tracker import SignalTracker, build_signal_entry, resolve_signal_on
 logger = logging.getLogger("gabtrade.engine")
 
 H1_WARMUP_MIN_BARS = 60
+H1_EMA200_WARMUP_MIN_BARS = 250
+H1_EMA200_MODES = frozenset({"h1_ema200", "h1_ema50_200", "h1_ema20_50_200"})
 
 
 class StrategyEngine:
@@ -41,6 +44,7 @@ class StrategyEngine:
         warmup_bars: int = 250,
         signal_log_size: int = 50,
         break_even_r: float | None = None,
+        email_notifier: EmailNotifier | None = None,
     ) -> None:
         self._profiles: dict[str, MarketProfile] = load_market_profiles(config_path)
         self._strategy = create_strategy("PullbackStrategy")
@@ -49,6 +53,7 @@ class StrategyEngine:
         self._replay_interval_sec = replay_interval_sec
         self._binance_poll_sec = binance_poll_sec
         self._break_even_r = break_even_r
+        self._email_notifier = email_notifier
 
         self._feed_mode: FeedMode = feed_mode
         self._timeframe: TimeframeType = timeframe
@@ -58,20 +63,38 @@ class StrategyEngine:
         self._candles: dict[str, deque[Candle]] = {
             sym: deque(maxlen=history_size) for sym in self._profiles
         }
+        h1_history_size = max(history_size, H1_EMA200_WARMUP_MIN_BARS + 50)
         self._h1_candles: dict[str, deque[Candle]] = {
-            sym: deque(maxlen=history_size) for sym in self._profiles
+            sym: deque(maxlen=h1_history_size) for sym in self._profiles
         }
         self._current_htf_bias: dict[str, str | None] = {
             sym: None for sym in self._profiles
         }
         self._evaluations: dict[str, StrategyEvaluation] = {}
-        self._signals = SignalTracker(
-            max_entries=signal_log_size,
-            break_even_r=break_even_r,
-        )
+        self._signal_log_size = signal_log_size
+        self._trackers: dict[str, SignalTracker] = {}
+        for profile in self._profiles.values():
+            for sub in profile.signal_profiles():
+                self._trackers[self._tracker_key(sub)] = SignalTracker(
+                    max_entries=signal_log_size,
+                    break_even_r=break_even_r,
+                    eod_close_utc=sub.eod_close_utc,
+                )
         self._last_evaluated_closed_time: dict[str, int] = {
             sym: 0 for sym in self._profiles
         }
+
+    @staticmethod
+    def _tracker_key(profile: MarketProfile) -> str:
+        return f"{profile.symbol}:{profile.profile_id}" if profile.profile_id else profile.symbol
+
+    def _required_h1_warmup_bars(self, profile: MarketProfile) -> int:
+        modes = [sub.htf_filter for sub in (profile, *profile.signal_profiles())]
+        if any(mode in H1_EMA200_MODES for mode in modes):
+            return max(self._warmup_bars, H1_EMA200_WARMUP_MIN_BARS)
+        if any(mode != "off" for mode in modes):
+            return max(self._warmup_bars, H1_WARMUP_MIN_BARS + 20)
+        return 0
 
     def _build_feed(self, feed_mode: FeedMode, timeframe: TimeframeType) -> MarketFeed:
         if feed_mode == "binance":
@@ -93,6 +116,10 @@ class StrategyEngine:
     @property
     def feed_mode(self) -> FeedMode:
         return self._feed_mode
+
+    @property
+    def mode(self) -> str:
+        return "live" if self._feed_mode == "binance" else "replay"
 
     @property
     def timeframe(self) -> TimeframeType:
@@ -132,7 +159,8 @@ class StrategyEngine:
             if candle.is_closed:
                 existing[candle.time] = candle
         dq.clear()
-        for ts in sorted(existing)[-self._history_size :]:
+        max_len = dq.maxlen or self._history_size
+        for ts in sorted(existing)[-max_len:]:
             dq.append(existing[ts])
 
     def _compute_htf_bias(
@@ -150,25 +178,41 @@ class StrategyEngine:
         if as_of_close_time is not None:
             closed_h1 = [c for c in closed_h1 if (c.time + h1_sec) <= as_of_close_time]
 
-        if len(closed_h1) < 50:
+        if profile.htf_filter in H1_EMA200_MODES:
+            if len(closed_h1) < 200:
+                return "NEUTRAL"
+        elif len(closed_h1) < 50:
             return "NEUTRAL"
 
         closes = [c.close for c in closed_h1]
         if profile.htf_filter == "h1_ema20_50":
             ema20 = ema_series(closes, 20)[-1]
             ema50 = ema_series(closes, 50)[-1]
-            if ema20 > ema50:
-                return "UP"
-            if ema20 < ema50:
-                return "DOWN"
-            return "NEUTRAL"
+            return "UP" if ema20 > ema50 else ("DOWN" if ema20 < ema50 else "NEUTRAL")
 
         if profile.htf_filter == "h1_ema50":
             ema50 = ema_series(closes, 50)[-1]
             last_close = closes[-1]
-            if last_close > ema50:
+            return "UP" if last_close > ema50 else ("DOWN" if last_close < ema50 else "NEUTRAL")
+
+        if profile.htf_filter == "h1_ema200":
+            ema200 = ema_series(closes, 200)[-1]
+            last_close = closes[-1]
+            return "UP" if last_close > ema200 else ("DOWN" if last_close < ema200 else "NEUTRAL")
+
+        if profile.htf_filter == "h1_ema50_200":
+            ema50 = ema_series(closes, 50)[-1]
+            ema200 = ema_series(closes, 200)[-1]
+            return "UP" if ema50 > ema200 else ("DOWN" if ema50 < ema200 else "NEUTRAL")
+
+        if profile.htf_filter == "h1_ema20_50_200":
+            ema20 = ema_series(closes, 20)[-1]
+            ema50 = ema_series(closes, 50)[-1]
+            ema200 = ema_series(closes, 200)[-1]
+            last_close = closes[-1]
+            if ema20 > ema50 and last_close > ema200:
                 return "UP"
-            if last_close < ema50:
+            if ema20 < ema50 and last_close < ema200:
                 return "DOWN"
             return "NEUTRAL"
 
@@ -217,12 +261,12 @@ class StrategyEngine:
                 )
 
         h1_histories: dict[str, list[Candle]] = {}
-        h1_count = max(self._warmup_bars, H1_WARMUP_MIN_BARS + 20)
         for sym, profile in self._profiles.items():
-            if profile.htf_filter == "off":
+            h1_count = self._required_h1_warmup_bars(profile)
+            if h1_count <= 0:
                 h1_histories[sym] = []
                 continue
-            if self._timeframe == "H1":
+            if self._timeframe == "H1" and len(histories[sym]) >= h1_count:
                 h1_histories[sym] = list(histories[sym])
                 continue
             try:
@@ -239,59 +283,72 @@ class StrategyEngine:
         profile: MarketProfile,
         initial: list[Candle],
         h1_initial: list[Candle] | None = None,
-    ) -> list[SignalLogEntry]:
+    ) -> dict[str, list[SignalLogEntry]]:
         self._candles[sym].clear()
         self._h1_candles[sym].clear()
         if h1_initial:
             self._merge_closed_h1_candles(sym, h1_initial)
 
+        subprofiles = profile.signal_profiles()
+        by_tracker: dict[str, list[SignalLogEntry]] = {
+            self._tracker_key(sub): [] for sub in subprofiles
+        }
+
         if not initial:
             self._last_evaluated_closed_time[sym] = 0
-            return []
+            return by_tracker
 
         self._candles[sym].extend(initial)
-        sym_signals: list[SignalLogEntry] = []
         start_idx = min(50, len(initial))
         last_closed_time = 0
         tf_sec = TIMEFRAME_SECONDS[self._timeframe]
 
         for idx in range(start_idx, len(initial) + 1):
             current = initial[idx - 1]
-            if profile.signals_enabled:
-                for open_sig in sym_signals:
+            for sub in subprofiles:
+                if not sub.signals_enabled:
+                    continue
+                tkey = self._tracker_key(sub)
+                for open_sig in by_tracker[tkey]:
                     resolve_signal_on_candle(
                         open_sig,
                         current,
-                        profile.digits,
+                        sub.digits,
                         break_even_r=self._break_even_r,
+                        eod_close_utc=sub.eod_close_utc,
                     )
 
             if not current.is_closed:
                 continue
 
             last_closed_time = current.time
-            if not profile.signals_enabled:
-                continue
-
-            has_open = any(s.outcome == "OPEN" for s in sym_signals)
-            htf_bias = self._compute_htf_bias(
-                sym, profile, as_of_close_time=current.time + tf_sec
-            )
-            ev = self._strategy.evaluate(
-                initial[:idx],
-                profile,
-                is_closed=True,
-                in_session=self._is_in_session(profile, current.time),
-                has_open_position=has_open,
-                htf_bias=htf_bias,
-                sl_atr_mult=profile.sl_atr_mult,
-            )
-            entry = build_signal_entry(ev)
-            if entry is not None and not has_open:
-                sym_signals.append(entry)
+            for sub in subprofiles:
+                if not sub.signals_enabled:
+                    continue
+                tkey = self._tracker_key(sub)
+                sub_signals = by_tracker[tkey]
+                has_open = any(s.outcome == "OPEN" for s in sub_signals)
+                htf_bias = self._compute_htf_bias(
+                    sym, sub, as_of_close_time=current.time + tf_sec
+                )
+                ev = self._strategy.evaluate(
+                    initial[:idx],
+                    sub,
+                    is_closed=True,
+                    in_session=self._is_in_session(sub, current.time),
+                    has_open_position=has_open,
+                    htf_bias=htf_bias,
+                    sl_atr_mult=sub.sl_atr_mult,
+                )
+                ev.profile_id = sub.profile_id
+                ev.profile_label = sub.profile_label
+                ev.eod_close_utc = sub.eod_close_utc
+                entry = build_signal_entry(ev)
+                if entry is not None and not has_open:
+                    sub_signals.append(entry)
 
         self._last_evaluated_closed_time[sym] = last_closed_time
-        return sym_signals
+        return by_tracker
 
     def _evaluate_display(self, sym: str, profile: MarketProfile) -> StrategyEvaluation | None:
         candles_list = list(self._candles[sym])
@@ -300,9 +357,16 @@ class StrategyEngine:
         if not candles_list:
             return None
         last = candles_list[-1]
-        has_open = (
-            profile.signals_enabled and self._signals.get_open_signal(sym) is not None
-        )
+        subprofiles = profile.signal_profiles()
+        active_tracker: SignalTracker | None = None
+        for sub in reversed(subprofiles):
+            if sub.signals_enabled:
+                tr = self._trackers[self._tracker_key(sub)]
+                if tr.get_open_signal(sym) is not None:
+                    active_tracker = tr
+                    break
+
+        has_open = active_tracker is not None
         ev = self._strategy.evaluate(
             candles_list,
             profile,
@@ -313,9 +377,9 @@ class StrategyEngine:
             sl_atr_mult=profile.sl_atr_mult,
         )
         ev = self._apply_signals_guard(ev, profile)
-        if not profile.signals_enabled:
+        if not profile.signals_enabled or active_tracker is None:
             return ev
-        return self._signals.attach_active_position_overlays(ev)
+        return active_tracker.attach_active_position_overlays(ev)
 
     async def initialize(self) -> None:
         await self.configure(self._feed_mode, self._timeframe)
@@ -328,21 +392,40 @@ class StrategyEngine:
 
             histories, h1_histories = await self._fetch_initial_histories(feed_mode, timeframe)
 
-            self._signals.clear()
+            for tracker in self._trackers.values():
+                tracker.clear()
             self._evaluations.clear()
-            warmup_signals: list[SignalLogEntry] = []
 
             for sym, profile in self._profiles.items():
-                warmup_signals.extend(
-                    self._warmup_symbol(sym, profile, histories[sym], h1_histories[sym])
+                warmup_by_tracker = self._warmup_symbol(
+                    sym, profile, histories[sym], h1_histories[sym]
                 )
-
-            self._signals.extend_sorted(warmup_signals)
+                for tkey, entries in warmup_by_tracker.items():
+                    self._trackers[tkey].extend_sorted(entries)
 
             for sym, profile in self._profiles.items():
                 ev = self._evaluate_display(sym, profile)
                 if ev is not None:
                     self._evaluations[sym] = ev
+
+                req_h1 = self._required_h1_warmup_bars(profile)
+                if req_h1 > 0:
+                    loaded_h1 = len(self._h1_candles[sym])
+                    logger.info(
+                        "Rozgrzewka H1 %s: %d/%d świec zamkniętych | htf=%s | bias=%s",
+                        sym,
+                        loaded_h1,
+                        req_h1,
+                        profile.htf_filter,
+                        self._current_htf_bias.get(sym),
+                    )
+                subprofiles = profile.signal_profiles()
+                if len(subprofiles) > 1 or any(sub.profile_id for sub in subprofiles):
+                    summary = ", ".join(
+                        f"{sub.profile_id or sub.symbol}(RR={sub.risk_reward}, end={sub.session_end}, eod={sub.eod_close_utc or 'OFF'})"
+                        for sub in subprofiles
+                    )
+                    logger.info("Aktywne profile %s: %s", sym, summary)
 
     async def _refresh_h1_if_needed(
         self, sym: str, profile: MarketProfile, base_candles: list[Candle]
@@ -361,7 +444,7 @@ class StrategyEngine:
 
         h1_dq = self._h1_candles[sym]
         if not h1_dq:
-            h1_count = max(self._warmup_bars, H1_WARMUP_MIN_BARS + 20)
+            h1_count = self._required_h1_warmup_bars(profile)
             try:
                 fetched = await self._fetch_h1_initial(sym, count=h1_count)
                 self._merge_closed_h1_candles(sym, fetched)
@@ -386,6 +469,13 @@ class StrategyEngine:
     async def step_all(
         self,
     ) -> tuple[list[tuple[str, Candle, StrategyEvaluation]], list[SignalLogEntry]]:
+        pending_open_emails: list[
+            tuple[SignalLogEntry, MarketProfile, str | None, TimeframeType]
+        ] = []
+        pending_close_emails: list[
+            tuple[SignalLogEntry, MarketProfile, TimeframeType]
+        ] = []
+
         async with self._lock:
             updates: list[tuple[str, Candle, StrategyEvaluation]] = []
             changed_signals: list[SignalLogEntry] = []
@@ -396,12 +486,14 @@ class StrategyEngine:
             )
 
             tf_sec = TIMEFRAME_SECONDS[self._timeframe]
+            is_live_mode = self.mode == "live"
 
             for sym, result in zip(self._profiles, fetched):
                 if isinstance(result, Exception) or not result:
                     continue
 
                 profile = self._profiles[sym]
+                subprofiles = profile.signal_profiles()
                 await self._refresh_h1_if_needed(sym, profile, result)
                 dq = self._candles[sym]
 
@@ -414,10 +506,20 @@ class StrategyEngine:
                     else:
                         dq.append(candle)
 
-                    if profile.signals_enabled:
-                        changed_signals.extend(
-                            self._signals.resolve_open_signals(sym, candle, profile.digits)
+                    for sub in subprofiles:
+                        if not sub.signals_enabled:
+                            continue
+                        sub_tracker = self._trackers[self._tracker_key(sub)]
+                        resolved = sub_tracker.resolve_open_signals(
+                            sym, candle, sub.digits
                         )
+                        changed_signals.extend(resolved)
+                        if is_live_mode and self._email_notifier is not None:
+                            for closed_sig in resolved:
+                                if closed_sig.outcome in ("WIN", "LOSS"):
+                                    pending_close_emails.append(
+                                        (closed_sig, sub, self._timeframe)
+                                    )
 
                     # Ewaluacja nowych sygnałów WYŁĄCZNIE raz — w chwili zamknięcia świecy
                     if (
@@ -425,22 +527,32 @@ class StrategyEngine:
                         and candle.time > self._last_evaluated_closed_time[sym]
                     ):
                         self._last_evaluated_closed_time[sym] = candle.time
-                        if profile.signals_enabled:
+                        for sub in subprofiles:
+                            if not sub.signals_enabled:
+                                continue
+                            sub_tracker = self._trackers[self._tracker_key(sub)]
                             htf_bias = self._compute_htf_bias(
-                                sym, profile, as_of_close_time=candle.time + tf_sec
+                                sym, sub, as_of_close_time=candle.time + tf_sec
                             )
                             closed_eval = self._strategy.evaluate(
                                 list(dq),
-                                profile,
+                                sub,
                                 is_closed=True,
-                                in_session=self._is_in_session(profile, candle.time),
-                                has_open_position=self._signals.get_open_signal(sym) is not None,
+                                in_session=self._is_in_session(sub, candle.time),
+                                has_open_position=sub_tracker.get_open_signal(sym) is not None,
                                 htf_bias=htf_bias,
-                                sl_atr_mult=profile.sl_atr_mult,
+                                sl_atr_mult=sub.sl_atr_mult,
                             )
-                            recorded = self._signals.record(closed_eval)
+                            closed_eval.profile_id = sub.profile_id
+                            closed_eval.profile_label = sub.profile_label
+                            closed_eval.eod_close_utc = sub.eod_close_utc
+                            recorded = sub_tracker.record(closed_eval)
                             if recorded is not None:
                                 changed_signals.append(recorded)
+                                if is_live_mode and self._email_notifier is not None:
+                                    pending_open_emails.append(
+                                        (recorded, sub, htf_bias, self._timeframe)
+                                    )
 
                 if not dq:
                     continue
@@ -450,7 +562,13 @@ class StrategyEngine:
                     self._evaluations[sym] = display_eval
                     updates.append((sym, dq[-1], display_eval))
 
-            return updates, changed_signals
+        if self._email_notifier is not None and self.mode == "live":
+            if pending_open_emails:
+                await self._email_notifier.notify_signal_batch(pending_open_emails)
+            for closed_sig, profile, tf in pending_close_emails:
+                await self._email_notifier.notify_close(closed_sig, profile, tf)
+
+        return updates, changed_signals
 
     def get_snapshot(self, symbol: str) -> dict[str, Any]:
         if symbol not in self._profiles:
@@ -479,4 +597,12 @@ class StrategyEngine:
         return {sym: ev.to_dict() for sym, ev in self._evaluations.items()}
 
     def get_signal_log(self, limit: int = 30) -> list[dict[str, Any]]:
-        return self._signals.get_log(limit=limit)
+        all_entries: list[SignalLogEntry] = []
+        for tracker in self._trackers.values():
+            all_entries.extend(tracker.get_entries())
+        ordered = sorted(
+            all_entries,
+            key=lambda item: (item.time, item.symbol, item.profile_id or ""),
+            reverse=True,
+        )
+        return [item.to_dict() for item in ordered[:limit]]

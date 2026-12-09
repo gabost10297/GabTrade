@@ -124,6 +124,18 @@ export function SignalLogPanel({
               >
                 <div className="signal-log-top">
                   <span className="signal-log-symbol">{item.symbol}</span>
+                  {item.profile_id && (
+                    <span
+                      className={`profile-badge ${
+                        item.profile_id === "A-INTRADAY"
+                          ? "profile-intraday"
+                          : "profile-swing"
+                      }`}
+                      title={item.profile_label ?? item.profile_id}
+                    >
+                      {item.profile_id}
+                    </span>
+                  )}
                   <span
                     className={`signal-badge ${signalBadgeClass(item.signal)}`}
                   >
@@ -169,7 +181,9 @@ export function SignalLogPanel({
                       <span className="outcome-pnl">
                         {item.is_breakeven
                           ? "SL na BE — czeka na TP"
-                          : "Czeka na SL/TP"}
+                          : item.eod_close_utc
+                            ? `Czeka na SL/TP (EOD ${item.eod_close_utc})`
+                            : "Czeka na SL/TP"}
                       </span>
                     )
                   ) : (

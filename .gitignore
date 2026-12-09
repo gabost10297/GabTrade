@@ -12,6 +12,7 @@ backend/data/
 *.spec
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 secrets.*

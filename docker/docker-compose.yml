@@ -9,6 +9,7 @@ services:
     volumes:
       - ../backend:/app
     env_file:
-      - ../.env
+      # Przekazuje GABTRADE_API_TOKEN oraz zmienne EMAIL_* / SMTP_* spoza repozytorium
+      - ${GABTRADE_ENV_FILE:-${HOME}/.config/gabtrade/.env}
     environment:
       - PYTHONUNBUFFERED=1

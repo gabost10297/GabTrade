@@ -13,11 +13,13 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from backtesting import (
+    HTF_MODES,
     SymbolBacktestResult,
     align_h1_biases_to_candles,
     build_htf_bias_table,
     fetch_spread_for_backtest,
     load_h1_candles_for_base,
+    parse_hhmm_utc,
     print_ablation_report,
     print_report,
     print_sweep_report,
@@ -118,6 +120,52 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Tymczasowo nadpisuje session_start dla US500 (np. 09:45 lub 10:00).",
     )
+    parser.add_argument(
+        "--max-hold-hours",
+        type=float,
+        default=0.0,
+        help="Maksymalny czas utrzymania pozycji w godzinach (0.0 wyłącza zamknięcie czasowe).",
+    )
+    parser.add_argument(
+        "--htf-filter",
+        choices=["off", "h1_ema20_50", "h1_ema200", "h1_ema50_200", "h1_ema20_50_200"],
+        default=None,
+        help="Opcjonalne nadpisanie htf_filter z markets.yaml dla testowanych symboli.",
+    )
+    parser.add_argument(
+        "--sl-atr",
+        type=float,
+        default=None,
+        help="Opcjonalne nadpisanie mnożnika SL (sl_atr_mult) z markets.yaml.",
+    )
+    parser.add_argument(
+        "--rr",
+        type=float,
+        default=None,
+        help="Opcjonalne nadpisanie Risk:Reward (rr) z markets.yaml.",
+    )
+    parser.add_argument(
+        "--session-end",
+        default=None,
+        help="Opcjonalne nadpisanie końca sesji nowych wejść (HH:MM w strefie rynku).",
+    )
+    parser.add_argument(
+        "--eod-close-utc",
+        default=None,
+        help="Opcjonalne zamknięcie otwartej pozycji o zadanej godzinie UTC (HH:MM, np. 21:30).",
+    )
+    parser.add_argument(
+        "--swap-bps-buy",
+        type=float,
+        default=0.0,
+        help="Koszt/kredyt swapowy w bps za każdą rolkę 22:00 UTC dla BUY (>0 koszt, <0 zysk).",
+    )
+    parser.add_argument(
+        "--swap-bps-sell",
+        type=float,
+        default=0.0,
+        help="Koszt/kredyt swapowy w bps za każdą rolkę 22:00 UTC dla SELL (>0 koszt, <0 zysk).",
+    )
     return parser.parse_args()
 
 
@@ -148,6 +196,12 @@ def main() -> None:
         raise SystemExit("Parametr --fee-bps nie może być ujemny.")
     if args.be_r < 0.0:
         raise SystemExit("Parametr --be-r nie może być ujemny.")
+    if args.max_hold_hours < 0.0:
+        raise SystemExit("Parametr --max-hold-hours nie może być ujemny.")
+    if args.sl_atr is not None and args.sl_atr <= 0.0:
+        raise SystemExit("Parametr --sl-atr musi być dodatni.")
+    if args.rr is not None and args.rr <= 0.0:
+        raise SystemExit("Parametr --rr musi być dodatni.")
 
     if args.us500_start is not None:
         try:
@@ -159,6 +213,57 @@ def main() -> None:
         normalized_start = parsed_start.strftime("%H:%M")
         if "US500" in profiles:
             profiles["US500"] = replace(profiles["US500"], session_start=normalized_start)
+
+    normalized_session_end: str | None = None
+    if args.session_end is not None:
+        try:
+            parsed_end = datetime.strptime(args.session_end.strip(), "%H:%M")
+        except ValueError as exc:
+            raise SystemExit(
+                f"Nieprawidłowy format --session-end ({args.session_end}); oczekiwano HH:MM."
+            ) from exc
+        normalized_session_end = parsed_end.strftime("%H:%M")
+
+    normalized_eod_close: str | None = None
+    if args.eod_close_utc is not None:
+        try:
+            parsed_eod = parse_hhmm_utc(args.eod_close_utc)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        if parsed_eod is not None:
+            normalized_eod_close = f"{parsed_eod[0]:02d}:{parsed_eod[1]:02d}"
+
+    for sym in selected_symbols:
+        prof = profiles[sym]
+        prof_updates: dict[str, object] = {}
+        if args.htf_filter is not None:
+            prof_updates["htf_filter"] = args.htf_filter
+        if args.sl_atr is not None:
+            prof_updates["sl_atr_mult"] = args.sl_atr
+            prof_updates["atr_sl_multiplier"] = args.sl_atr
+        if args.rr is not None:
+            prof_updates["risk_reward"] = args.rr
+        if normalized_session_end is not None:
+            prof_updates["session_end"] = normalized_session_end
+        if prof_updates:
+            profiles[sym] = replace(prof, **prof_updates)
+
+    override_parts: list[str] = []
+    if args.htf_filter is not None:
+        override_parts.append(f"htf={args.htf_filter}")
+    if args.sl_atr is not None:
+        override_parts.append(f"sl_atr={args.sl_atr:.2f}")
+    if args.rr is not None:
+        override_parts.append(f"rr={args.rr:.2f}")
+    if normalized_session_end is not None:
+        override_parts.append(f"session_end={normalized_session_end}")
+    if normalized_eod_close is not None:
+        override_parts.append(f"eod_close={normalized_eod_close} UTC")
+    if args.swap_bps_buy != 0.0 or args.swap_bps_sell != 0.0:
+        override_parts.append(
+            f"swap_buy={args.swap_bps_buy:+.2f}bps, swap_sell={args.swap_bps_sell:+.2f}bps"
+        )
+    overrides_summary = " | ".join(override_parts) if override_parts else None
 
     break_even_r: float | None = args.be_r if args.be_r > 0.0 else None
 
@@ -246,14 +351,18 @@ def main() -> None:
         )
 
         be_label = f"{break_even_r:.2f}R" if break_even_r is not None else "OFF"
+        hold_label = f"{args.max_hold_hours:.1f}h" if args.max_hold_hours > 0.0 else "OFF"
+        eod_label = f"{normalized_eod_close} UTC" if normalized_eod_close else "OFF"
         us500_start_label = profiles["US500"].session_start if "US500" in profiles else "—"
         print(
             f"\nBaza SQLite: {store.db_path} ({store.file_size_mb():.2f} MB | "
             f"retencja: {retention_days} dni)"
         )
         print(
-            f"Parametry symulacji: BE={be_label} | fee={args.fee_bps:.2f} bps/strona "
-            f"({2.0 * args.fee_bps:.2f} bps RT) | US500 session_start={us500_start_label}"
+            f"Parametry symulacji: BE={be_label} | max_hold={hold_label} | eod_close={eod_label} | "
+            f"fee={args.fee_bps:.2f} bps/strona ({2.0 * args.fee_bps:.2f} bps RT) | "
+            f"swap_buy/sell={args.swap_bps_buy:+.2f}/{args.swap_bps_sell:+.2f} bps/noc | "
+            f"US500 session_start={us500_start_label}"
         )
 
     if args.ablation:
@@ -268,6 +377,10 @@ def main() -> None:
                     strategy=strategy,
                     break_even_r=break_even_r,
                     fee_bps=args.fee_bps,
+                    max_hold_hours=args.max_hold_hours,
+                    eod_close_utc=normalized_eod_close,
+                    swap_bps_buy=args.swap_bps_buy,
+                    swap_bps_sell=args.swap_bps_sell,
                 )
                 for sym in selected_symbols
             ]
@@ -299,6 +412,10 @@ def main() -> None:
                 strategy_name=args.strategy,
                 break_even_r=break_even_r,
                 fee_bps=args.fee_bps,
+                max_hold_hours=args.max_hold_hours,
+                eod_close_utc=normalized_eod_close,
+                swap_bps_buy=args.swap_bps_buy,
+                swap_bps_sell=args.swap_bps_sell,
             )
             print_sweep_report(sweep_result, top_n=12)
         return
@@ -307,7 +424,9 @@ def main() -> None:
     for sym in selected_symbols:
         profile = profiles[sym]
         htf_biases = None
-        if profile.htf_filter in ("h1_ema50", "h1_ema20_50"):
+        if profile.htf_filter != "off":
+            if profile.htf_filter not in HTF_MODES:
+                raise SystemExit(f"Nieznany htf_filter dla {sym}: {profile.htf_filter}")
             htf_biases = align_h1_biases_to_candles(
                 base_candles=candles_by_symbol[sym],
                 base_timeframe=args.timeframe,
@@ -322,6 +441,10 @@ def main() -> None:
                 break_even_r=break_even_r,
                 fee_bps=args.fee_bps,
                 htf_biases=htf_biases,
+                max_hold_hours=args.max_hold_hours,
+                eod_close_utc=normalized_eod_close,
+                swap_bps_buy=args.swap_bps_buy,
+                swap_bps_sell=args.swap_bps_sell,
             )
         )
 
@@ -331,6 +454,7 @@ def main() -> None:
         days=test_days,
         strategy_name=args.strategy,
         show_trades=args.show_trades,
+        overrides_summary=overrides_summary,
     )
 
 

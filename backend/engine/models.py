@@ -25,12 +25,20 @@ class MarketProfile:
     session_weekdays: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6)
     signals_enabled: bool = True
     htf_filter: str = "off"
+    profile_id: str | None = None
+    profile_label: str | None = None
+    eod_close_utc: str | None = None
+    profiles: tuple["MarketProfile", ...] = ()
 
     def __post_init__(self) -> None:
         if self.sl_atr_mult == 1.5 and self.atr_sl_multiplier != 1.5:
             self.sl_atr_mult = self.atr_sl_multiplier
         elif self.atr_sl_multiplier == 1.5 and self.sl_atr_mult != 1.5:
             self.atr_sl_multiplier = self.sl_atr_mult
+
+    def signal_profiles(self) -> tuple["MarketProfile", ...]:
+        """Zwraca listę profili sygnałowych (lub pojedynczy profil bazowy)."""
+        return self.profiles if self.profiles else (self,)
 
 
 @dataclass(slots=True)
@@ -79,6 +87,9 @@ class StrategyEvaluation:
     risk_reward: float = 2.0
     signals_enabled: bool = True
     htf_bias: str | None = None
+    profile_id: str | None = None
+    profile_label: str | None = None
+    eod_close_utc: str | None = None
     overlays: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -98,12 +109,19 @@ class SignalLogEntry:
     risk_reward: float
     confidence: float
     reason: str
+    profile_id: str | None = None
+    profile_label: str | None = None
+    eod_close_utc: str | None = None
     sl_pct: float = 0.0
     tp_pct: float = 0.0
     outcome: OutcomeType = "OPEN"
     is_breakeven: bool = False
     exit_price: float | None = None
     resolved_time: int | None = None
+    closed_at: int | None = None
+    duration_hours: float | None = None
+    overnight_nights: int = 0
+    is_time_exit: bool = False
     pnl_points: float | None = None
     pnl_r: float | None = None
 

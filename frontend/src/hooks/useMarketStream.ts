@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  BackendConfig,
+  EmailAlertStatus,
+  EmailTestFeedback,
   FeedMode,
   HealthResponse,
   MarketSnapshot,
@@ -32,6 +35,9 @@ export interface MarketStreamState {
   timeframe: TimeframeType;
   isSwitching: boolean;
   alertsEnabled: boolean;
+  emailStatus: EmailAlertStatus | null;
+  isSendingTestEmail: boolean;
+  emailTestFeedback: EmailTestFeedback | null;
   markets: string[];
   activeSymbol: string;
   overview: Record<string, StrategyEvaluation>;
@@ -41,6 +47,7 @@ export interface MarketStreamState {
   selectMarket: (symbol: string) => void;
   updateConfig: (nextFeed: FeedMode, nextTf: TimeframeType) => void;
   toggleAlerts: () => void;
+  sendTestEmail: () => Promise<void>;
 }
 
 function upsertSignalLog(
@@ -73,6 +80,10 @@ export function useMarketStream(): MarketStreamState {
   const [alertsEnabled, setAlertsEnabled] = useState<boolean>(
     loadInitialAlertsEnabled
   );
+  const [emailStatus, setEmailStatus] = useState<EmailAlertStatus | null>(null);
+  const [isSendingTestEmail, setIsSendingTestEmail] = useState<boolean>(false);
+  const [emailTestFeedback, setEmailTestFeedback] =
+    useState<EmailTestFeedback | null>(null);
 
   const [markets, setMarkets] = useState<string[]>([]);
   const [activeSymbol, setActiveSymbol] = useState<string>("GOLD");
@@ -82,6 +93,8 @@ export function useMarketStream(): MarketStreamState {
   const [signalLog, setSignalLog] = useState<SignalLogEntry[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const backendConfigRef = useRef<BackendConfig | null>(null);
+  const emailFeedbackTimerRef = useRef<number | null>(null);
   const activeSymbolRef = useRef<string>(activeSymbol);
   const alertsEnabledRef = useRef<boolean>(alertsEnabled);
   const seenOpenSignalIdsRef = useRef<Set<string>>(new Set());
@@ -184,6 +197,7 @@ export function useMarketStream(): MarketStreamState {
                 ?.notifySignal({
                   symbol: incoming.symbol,
                   side: incoming.signal,
+                  profileId: incoming.profile_id ?? undefined,
                   slPct,
                   tpPct,
                   entry: incoming.entry,
@@ -199,8 +213,10 @@ export function useMarketStream(): MarketStreamState {
 
     async function connect() {
       try {
-        const { url, token } = await window.tradingDesk.getBackendConfig();
+        const config = await window.tradingDesk.getBackendConfig();
         if (cancelled) return;
+        backendConfigRef.current = config;
+        const { url, token } = config;
         setBackendUrl(url);
 
         const res = await fetch(`${url}/health`, {
@@ -221,6 +237,16 @@ export function useMarketStream(): MarketStreamState {
           setActiveSymbol(initialSym);
           activeSymbolRef.current = initialSym;
         }
+
+        fetch(`${url}/alerts/email/status`, {
+          headers: { "X-App-Token": token },
+        })
+          .then(async (statusRes) => {
+            if (!statusRes.ok || cancelled) return;
+            const statusData: EmailAlertStatus = await statusRes.json();
+            if (!cancelled) setEmailStatus(statusData);
+          })
+          .catch(() => {});
 
         const wsUrl = url.replace(/^http/, "ws") + "/ws";
         const ws = new WebSocket(wsUrl);
@@ -265,6 +291,9 @@ export function useMarketStream(): MarketStreamState {
 
     return () => {
       cancelled = true;
+      if (emailFeedbackTimerRef.current !== null) {
+        window.clearTimeout(emailFeedbackTimerRef.current);
+      }
       wsRef.current?.close();
       wsRef.current = null;
     };
@@ -304,6 +333,68 @@ export function useMarketStream(): MarketStreamState {
     setAlertsEnabled((prev) => !prev);
   }, []);
 
+  const sendTestEmail = useCallback(async () => {
+    if (isSendingTestEmail) return;
+    setIsSendingTestEmail(true);
+    setEmailTestFeedback(null);
+    if (emailFeedbackTimerRef.current !== null) {
+      window.clearTimeout(emailFeedbackTimerRef.current);
+      emailFeedbackTimerRef.current = null;
+    }
+
+    const scheduleClearFeedback = () => {
+      emailFeedbackTimerRef.current = window.setTimeout(() => {
+        setEmailTestFeedback(null);
+        emailFeedbackTimerRef.current = null;
+      }, 4500);
+    };
+
+    try {
+      const config =
+        backendConfigRef.current ??
+        (await window.tradingDesk.getBackendConfig());
+      backendConfigRef.current = config;
+
+      const res = await fetch(`${config.url}/alerts/email/test`, {
+        method: "POST",
+        headers: { "X-App-Token": config.token },
+      });
+
+      if (res.ok) {
+        setEmailTestFeedback({ ok: true, message: "Wysłano" });
+        try {
+          const statusRes = await fetch(`${config.url}/alerts/email/status`, {
+            headers: { "X-App-Token": config.token },
+          });
+          if (statusRes.ok) {
+            setEmailStatus(await statusRes.json());
+          }
+        } catch {
+          // Ignorujemy błąd odświeżenia licznika
+        }
+      } else {
+        let errorMsg = `Błąd HTTP ${res.status}`;
+        try {
+          const payload = (await res.json()) as { detail?: unknown };
+          if (typeof payload.detail === "string" && payload.detail.trim()) {
+            errorMsg = payload.detail.trim();
+          }
+        } catch {
+          // Brak treści JSON
+        }
+        setEmailTestFeedback({ ok: false, message: errorMsg });
+      }
+    } catch (err) {
+      setEmailTestFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : "Błąd sieci",
+      });
+    } finally {
+      setIsSendingTestEmail(false);
+      scheduleClearFeedback();
+    }
+  }, [isSendingTestEmail]);
+
   return {
     backendUrl,
     health,
@@ -313,6 +404,9 @@ export function useMarketStream(): MarketStreamState {
     timeframe,
     isSwitching,
     alertsEnabled,
+    emailStatus,
+    isSendingTestEmail,
+    emailTestFeedback,
     markets,
     activeSymbol,
     overview,
@@ -322,5 +416,6 @@ export function useMarketStream(): MarketStreamState {
     selectMarket,
     updateConfig,
     toggleAlerts,
+    sendTestEmail,
   };
 }

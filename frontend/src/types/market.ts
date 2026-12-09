@@ -15,6 +15,18 @@ export interface BackendConfig {
   token: string;
 }
 
+export interface EmailAlertStatus {
+  enabled: boolean;
+  configured: boolean;
+  sent_today: number;
+  max_per_day: number;
+}
+
+export interface EmailTestFeedback {
+  ok: boolean;
+  message: string;
+}
+
 export interface HealthResponse {
   status: string;
   version: string;
@@ -69,6 +81,9 @@ export interface StrategyEvaluation {
   risk_reward: number;
   signals_enabled?: boolean;
   htf_bias?: HtfBias | null;
+  profile_id?: string | null;
+  profile_label?: string | null;
+  eod_close_utc?: string | null;
   overlays: {
     ema_fast_point: LinePoint;
     ema_slow_point: LinePoint;
@@ -101,6 +116,7 @@ export interface MarketUpdateEvent {
 export interface SignalNotificationPayload {
   symbol: string;
   side: "BUY" | "SELL";
+  profileId?: string;
   slPct?: number;
   tpPct?: number;
   entry: number;
@@ -118,6 +134,9 @@ export interface SignalLogEntry {
   risk_reward: number;
   confidence: number;
   reason: string;
+  profile_id?: string | null;
+  profile_label?: string | null;
+  eod_close_utc?: string | null;
   sl_pct?: number;
   tp_pct?: number;
   outcome: SignalOutcome;

@@ -1,4 +1,5 @@
 from collections import deque
+from datetime import datetime
 from typing import Any
 
 from .models import (
@@ -8,8 +9,81 @@ from .models import (
     build_price_lines,
 )
 
+SECONDS_PER_DAY = 86_400
 
-def build_signal_entry(evaluation: StrategyEvaluation) -> SignalLogEntry | None:
+
+def parse_hhmm_utc(value: str | None) -> tuple[int, int] | None:
+    """Parsuje godzinę UTC w formacie HH:MM; zwraca None dla pustej wartości."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = datetime.strptime(cleaned, "%H:%M")
+    except ValueError as exc:
+        raise ValueError(
+            f"Nieprawidłowy format godziny UTC ({value}); oczekiwano HH:MM."
+        ) from exc
+    return parsed.hour, parsed.minute
+
+
+def eod_offset_seconds(eod_close_utc: str | None) -> int | None:
+    parsed = parse_hhmm_utc(eod_close_utc)
+    if parsed is None:
+        return None
+    hour, minute = parsed
+    return (hour * 3600) + (minute * 60)
+
+
+def should_close_eod_utc(
+    open_time: int,
+    candle_time: int,
+    eod_offset_sec: int | None,
+) -> bool:
+    """Sprawdza, czy świeca osiąga lub przekracza najbliższą godzinę EOD UTC po otwarciu pozycji."""
+    if eod_offset_sec is None or candle_time <= open_time:
+        return False
+    day_idx = ((open_time - eod_offset_sec) // SECONDS_PER_DAY) + 1
+    next_eod_ts = (day_idx * SECONDS_PER_DAY) + eod_offset_sec
+    return candle_time >= next_eod_ts
+
+
+def close_signal_on_candle_close(
+    entry: SignalLogEntry,
+    candle: Candle,
+    digits: int,
+    risk_points: float,
+) -> None:
+    """Zamyka otwartą pozycję po cenie close świecy z uwzględnieniem połowy spreadu."""
+    half_spread = candle.spread / 2.0
+    sign = 1.0 if entry.signal == "BUY" else -1.0
+    exit_price = round(candle.close - (sign * half_spread), digits)
+    pnl_points_raw = (exit_price - entry.entry) * sign
+    pnl_r_raw = pnl_points_raw / risk_points if risk_points > 0.0 else 0.0
+
+    if pnl_r_raw > 1e-9:
+        entry.outcome = "WIN"
+    elif pnl_r_raw < -1e-9:
+        entry.outcome = "LOSS"
+    else:
+        entry.outcome = "BE"
+
+    entry.exit_price = exit_price
+    entry.resolved_time = candle.time
+    entry.closed_at = candle.time
+    entry.is_time_exit = True
+    entry.pnl_points = round(pnl_points_raw, digits)
+    entry.pnl_r = round(pnl_r_raw, 4)
+
+
+def build_signal_entry(
+    evaluation: StrategyEvaluation,
+    *,
+    profile_id: str | None = None,
+    profile_label: str | None = None,
+    eod_close_utc: str | None = None,
+) -> SignalLogEntry | None:
     if evaluation.signal == "WAIT":
         return None
     if (
@@ -18,6 +92,10 @@ def build_signal_entry(evaluation: StrategyEvaluation) -> SignalLogEntry | None:
         or evaluation.take_profit is None
     ):
         return None
+
+    eff_pid = profile_id if profile_id is not None else evaluation.profile_id
+    eff_plabel = profile_label if profile_label is not None else evaluation.profile_label
+    eff_eod = eod_close_utc if eod_close_utc is not None else evaluation.eod_close_utc
 
     if evaluation.entry > 0:
         sl_pct = round(
@@ -32,8 +110,14 @@ def build_signal_entry(evaluation: StrategyEvaluation) -> SignalLogEntry | None:
         sl_pct = 0.0
         tp_pct = 0.0
 
+    entry_id = (
+        f"{evaluation.symbol}-{eff_pid}-{evaluation.time}-{evaluation.signal}"
+        if eff_pid
+        else f"{evaluation.symbol}-{evaluation.time}-{evaluation.signal}"
+    )
+
     return SignalLogEntry(
-        id=f"{evaluation.symbol}-{evaluation.time}-{evaluation.signal}",
+        id=entry_id,
         time=evaluation.time,
         symbol=evaluation.symbol,
         strategy=evaluation.strategy,
@@ -44,6 +128,9 @@ def build_signal_entry(evaluation: StrategyEvaluation) -> SignalLogEntry | None:
         risk_reward=evaluation.risk_reward,
         confidence=evaluation.confidence,
         reason=evaluation.reason,
+        profile_id=eff_pid,
+        profile_label=eff_plabel,
+        eod_close_utc=eff_eod,
         sl_pct=sl_pct,
         tp_pct=tp_pct,
     )
@@ -54,8 +141,9 @@ def resolve_signal_on_candle(
     candle: Candle,
     digits: int,
     break_even_r: float | None = None,
+    eod_close_utc: str | None = None,
 ) -> bool:
-    """Rozlicza otwartą pozycję z uwzględnieniem kosztu spreadu i opcjonalnego Break-Even."""
+    """Rozlicza otwartą pozycję z uwzględnieniem kosztu spreadu, opcjonalnego Break-Even i EOD UTC."""
     if entry.outcome != "OPEN" or candle.time <= entry.time:
         return False
 
@@ -82,6 +170,7 @@ def resolve_signal_on_candle(
             entry.outcome = "BE"
             entry.exit_price = entry.stop_loss
             entry.resolved_time = candle.time
+            entry.closed_at = candle.time
             entry.pnl_points = 0.0
             entry.pnl_r = 0.0
             return True
@@ -89,6 +178,7 @@ def resolve_signal_on_candle(
         entry.outcome = "LOSS"
         entry.exit_price = entry.stop_loss
         entry.resolved_time = candle.time
+        entry.closed_at = candle.time
         entry.pnl_points = round((entry.stop_loss - entry.entry) * sign, digits)
         entry.pnl_r = -1.0
         return True
@@ -97,6 +187,7 @@ def resolve_signal_on_candle(
         entry.outcome = "WIN"
         entry.exit_price = entry.take_profit
         entry.resolved_time = candle.time
+        entry.closed_at = candle.time
         entry.pnl_points = round((entry.take_profit - entry.entry) * sign, digits)
         entry.pnl_r = round(entry.risk_reward, 2)
         return True
@@ -112,6 +203,13 @@ def resolve_signal_on_candle(
             entry.stop_loss = entry.entry
             entry.is_breakeven = True
 
+    eff_eod = eod_close_utc if eod_close_utc is not None else entry.eod_close_utc
+    eod_offset = eod_offset_seconds(eff_eod)
+    if eod_offset is not None and should_close_eod_utc(entry.time, candle.time, eod_offset):
+        risk_pts = max(abs(entry.entry - entry.stop_loss), 10 ** (-digits))
+        close_signal_on_candle_close(entry, candle, digits, risk_pts)
+        return True
+
     return False
 
 
@@ -122,9 +220,11 @@ class SignalTracker:
         self,
         max_entries: int = 50,
         break_even_r: float | None = None,
+        eod_close_utc: str | None = None,
     ) -> None:
         self._max_entries = max_entries
         self._break_even_r = break_even_r
+        self._eod_close_utc = eod_close_utc
         self._entries: deque[SignalLogEntry] = deque(maxlen=max_entries)
 
     def clear(self) -> None:
@@ -151,9 +251,13 @@ class SignalTracker:
                 candle,
                 digits,
                 break_even_r=self._break_even_r,
+                eod_close_utc=self._eod_close_utc,
             ):
                 resolved.append(entry)
         return resolved
+
+    def get_entries(self) -> list[SignalLogEntry]:
+        return list(self._entries)
 
     def record(self, evaluation: StrategyEvaluation) -> SignalLogEntry | None:
         if self.get_open_signal(evaluation.symbol) is not None:

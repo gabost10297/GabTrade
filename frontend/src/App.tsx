@@ -17,6 +17,9 @@ export function App() {
     timeframe,
     isSwitching,
     alertsEnabled,
+    emailStatus,
+    isSendingTestEmail,
+    emailTestFeedback,
     markets,
     activeSymbol,
     overview,
@@ -26,6 +29,7 @@ export function App() {
     selectMarket,
     updateConfig,
     toggleAlerts,
+    sendTestEmail,
   } = useMarketStream();
 
   const activeEval: StrategyEvaluation | null =
@@ -49,15 +53,19 @@ export function App() {
   return (
     <div className="app-shell">
       <TopBar
-        version={health?.version ?? "0.3.0"}
+        version={health?.version ?? "0.3.2"}
         feedMode={feedMode}
         timeframe={timeframe}
         isSwitching={isSwitching}
         alertsEnabled={alertsEnabled}
+        emailStatus={emailStatus}
+        isSendingTestEmail={isSendingTestEmail}
+        emailTestFeedback={emailTestFeedback}
         backendUrl={backendUrl}
         wsStatus={wsStatus}
         onConfigChange={updateConfig}
         onToggleAlerts={toggleAlerts}
+        onSendTestEmail={sendTestEmail}
       />
 
       {error && <div className="error-banner">Błąd połączenia: {error}</div>}

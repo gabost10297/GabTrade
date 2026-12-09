@@ -1,6 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, status
 from pydantic import BaseModel
 
+from engine.email_notifier import (
+    EmailCooldownError,
+    EmailNotConfiguredError,
+    EmailNotifier,
+    EmailSendError,
+)
 from engine.models import FeedMode, TimeframeType
 from engine.settings import AppSettings
 from engine.strategy_engine import StrategyEngine
@@ -19,10 +25,12 @@ def create_api_router(
     ws_manager: ConnectionManager,
     settings: AppSettings,
     app_version: str,
+    email_notifier: EmailNotifier | None = None,
 ) -> APIRouter:
     router = APIRouter()
     verify_token = make_token_verifier(settings.api_token)
     auth_dep = [Depends(verify_token)]
+    active_email_notifier = email_notifier or EmailNotifier(settings.email)
 
     @router.get("/health", dependencies=auth_dep)
     def health():
@@ -68,6 +76,28 @@ def create_api_router(
     def signal_log(limit: int = 30):
         safe_limit = max(1, min(limit, 50))
         return {"signals": engine.get_signal_log(limit=safe_limit)}
+
+    @router.get("/alerts/email/status", dependencies=auth_dep)
+    def email_alert_status():
+        return active_email_notifier.get_status()
+
+    @router.post("/alerts/email/test", dependencies=auth_dep)
+    async def send_test_email():
+        try:
+            await active_email_notifier.send_test_email()
+            return {"ok": True}
+        except EmailNotConfiguredError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except EmailCooldownError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)
+            ) from exc
+        except EmailSendError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
 
     @router.websocket("/ws")
     async def market_stream(ws: WebSocket):

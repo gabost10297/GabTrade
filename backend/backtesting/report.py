@@ -4,10 +4,13 @@ from engine.markets import resolve_timezone
 from engine.models import SignalLogEntry, TimeframeType
 
 from .runner import (
+    DurationStats,
+    SegmentStats,
     SweepResult,
     SweepRowResult,
     SymbolBacktestResult,
     compute_metrics,
+    compute_trade_breakdown_stats,
 )
 
 
@@ -16,6 +19,13 @@ def format_timestamp(unix_sec: int) -> str:
         return "—"
     tz = resolve_timezone("Europe/Warsaw")
     return datetime.fromtimestamp(unix_sec, tz=tz).strftime("%Y-%m-%d %H:%M")
+
+
+def format_short_timestamp(unix_sec: int | None) -> str:
+    if unix_sec is None or unix_sec <= 0:
+        return "—"
+    tz = resolve_timezone("Europe/Warsaw")
+    return datetime.fromtimestamp(unix_sec, tz=tz).strftime("%m-%d %H:%M")
 
 
 def _format_profit_factor(pf: float) -> str:
@@ -40,15 +50,45 @@ def _format_summary_row(
     )
 
 
+def _format_duration_line(label: str, dur: DurationStats) -> str:
+    if (
+        dur.count == 0
+        or dur.median_hours is None
+        or dur.mean_hours is None
+        or dur.max_hours is None
+    ):
+        return f"    {label:<18} (n={dur.count:>2}): —"
+    return (
+        f"    {label:<18} (n={dur.count:>2}): "
+        f"med {dur.median_hours:>5.1f}h | śr {dur.mean_hours:>5.1f}h | max {dur.max_hours:>5.1f}h"
+    )
+
+
+def _format_segment_line(
+    label: str,
+    seg: SegmentStats,
+    *,
+    show_nights: bool = False,
+) -> str:
+    nights_part = f" | noce (22:00 UTC): {seg.nights}" if show_nights else ""
+    return (
+        f"    {label:<20} {seg.count:>3} tranz. | "
+        f"WR {seg.win_rate:>5.1f}% | {seg.total_r:>+8.2f}R{nights_part}"
+    )
+
+
 def print_report(
     results: list[SymbolBacktestResult],
     timeframe: TimeframeType,
     days: int,
     strategy_name: str,
     show_trades: int,
+    overrides_summary: str | None = None,
 ) -> None:
     print()
     print(f"=== GabTrade Backtest | {strategy_name} | {timeframe} | okno {days} dni ===")
+    if overrides_summary:
+        print(f"Nadpisania: {overrides_summary}")
     print()
     header = (
         f"{'RYNEK':<8} {'ŚWIECE':>7} {'SPREAD':>7} {'TRANZ.':>7} {'W/BE/L':>11} "
@@ -76,6 +116,20 @@ def print_report(
     total_candles = sum(r.candles_count for r in results)
     print(_format_summary_row("RAZEM", total_candles, "—", total_metrics))
 
+    print("\nStatystyki czasu trwania, sesyjności i kierunku (zamknięte transakcje):")
+    for res in results:
+        stats = compute_trade_breakdown_stats(res.closed_signals)
+        if stats.total == 0:
+            print(f"  {res.symbol}: brak zamkniętych transakcji")
+            continue
+        print(f"  {res.symbol} ({stats.total} tranz.):")
+        print(_format_duration_line("Czas WIN", stats.win_duration))
+        print(_format_duration_line("Czas LOSS", stats.loss_duration))
+        print(_format_segment_line("Intraday (0 nocy):", stats.intraday))
+        print(_format_segment_line("Overnight (>=1 n.):", stats.overnight))
+        print(_format_segment_line("Kierunek BUY:", stats.buy, show_nights=True))
+        print(_format_segment_line("Kierunek SELL:", stats.sell, show_nights=True))
+
     print("\nZakres danych i rozkład reżimów (liczba świec):")
     for res in results:
         date_span = f"{format_timestamp(res.start_time)} -> {format_timestamp(res.end_time)}"
@@ -90,10 +144,18 @@ def print_report(
         ordered = sorted(all_closed, key=lambda s: s.time, reverse=True)[:show_trades]
         print(f"\nOstatnie {len(ordered)} zamkniętych transakcji:")
         for sig in ordered:
+            close_ts = sig.closed_at if sig.closed_at is not None else sig.resolved_time
+            dur_hours = (
+                sig.duration_hours
+                if sig.duration_hours is not None
+                else (max(0.0, (close_ts - sig.time) / 3600.0) if close_ts else 0.0)
+            )
+            exit_tag = " [TIME]" if sig.is_time_exit else ""
             print(
-                f"  {format_timestamp(sig.time)} | {sig.symbol:<5} {sig.signal:<4} | "
+                f"  {format_timestamp(sig.time)} -> {format_short_timestamp(close_ts)} ({dur_hours:.1f}h) | "
+                f"{sig.symbol:<5} {sig.signal:<4} | "
                 f"E: {sig.entry:.2f} SL: {sig.stop_loss:.2f} TP: {sig.take_profit:.2f} | "
-                f"{sig.outcome:<4} ({sig.pnl_r:+.2f}R, {sig.pnl_points:+.2f} pkt)"
+                f"{sig.outcome:<4} ({sig.pnl_r:+.2f}R, {sig.pnl_points:+.2f} pkt){exit_tag}"
             )
 
 

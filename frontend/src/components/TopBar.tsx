@@ -1,4 +1,9 @@
-import { FeedMode, TimeframeType } from "../types/market";
+import {
+  EmailAlertStatus,
+  EmailTestFeedback,
+  FeedMode,
+  TimeframeType,
+} from "../types/market";
 import { TIMEFRAMES } from "../utils/format";
 
 interface TopBarProps {
@@ -7,10 +12,25 @@ interface TopBarProps {
   timeframe: TimeframeType;
   isSwitching: boolean;
   alertsEnabled: boolean;
+  emailStatus: EmailAlertStatus | null;
+  isSendingTestEmail: boolean;
+  emailTestFeedback: EmailTestFeedback | null;
   backendUrl: string;
   wsStatus: string;
   onConfigChange: (nextFeed: FeedMode, nextTf: TimeframeType) => void;
   onToggleAlerts: () => void;
+  onSendTestEmail: () => void;
+}
+
+function formatEmailBadgeLabel(
+  emailStatus: EmailAlertStatus | null,
+  isSending: boolean
+): string {
+  if (isSending) return "Email...";
+  if (!emailStatus) return "Email";
+  if (!emailStatus.enabled) return "Email: OFF";
+  if (!emailStatus.configured) return "Email: Brak SMTP";
+  return `Email: ON (${emailStatus.sent_today}/${emailStatus.max_per_day})`;
 }
 
 export function TopBar({
@@ -19,11 +39,17 @@ export function TopBar({
   timeframe,
   isSwitching,
   alertsEnabled,
+  emailStatus,
+  isSendingTestEmail,
+  emailTestFeedback,
   backendUrl,
   wsStatus,
   onConfigChange,
   onToggleAlerts,
+  onSendTestEmail,
 }: TopBarProps) {
+  const emailReady = Boolean(emailStatus?.enabled && emailStatus?.configured);
+
   return (
     <header className="topbar">
       <div className="brand">
@@ -80,6 +106,28 @@ export function TopBar({
         >
           {alertsEnabled ? "🔔 Alerty ON" : "🔕 Wyciszono"}
         </button>
+
+        <div className="email-test-group">
+          <button
+            type="button"
+            className={`email-test-btn ${emailReady ? "is-ready" : "is-off"}`}
+            disabled={!backendUrl || isSendingTestEmail}
+            onClick={onSendTestEmail}
+            title="Wyślij testowy alert e-mail (SMTP)"
+          >
+            {formatEmailBadgeLabel(emailStatus, isSendingTestEmail)}
+          </button>
+          {emailTestFeedback && (
+            <span
+              className={`email-feedback ${
+                emailTestFeedback.ok ? "is-ok" : "is-err"
+              }`}
+              role="status"
+            >
+              {emailTestFeedback.message}
+            </span>
+          )}
+        </div>
 
         {isSwitching && <span className="switching-tag">Ładowanie...</span>}
       </div>

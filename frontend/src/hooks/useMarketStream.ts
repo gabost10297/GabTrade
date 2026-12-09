@@ -9,6 +9,19 @@ import {
   TimeframeType,
   WsServerMessage,
 } from "../types/market";
+import { playSignalAlertTone } from "../utils/alertSound";
+
+const ALERTS_STORAGE_KEY = "gabtrade:alertsEnabled";
+
+function loadInitialAlertsEnabled(): boolean {
+  try {
+    const saved = window.localStorage.getItem(ALERTS_STORAGE_KEY);
+    if (saved === "false") return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
 
 export interface MarketStreamState {
   backendUrl: string;
@@ -18,6 +31,7 @@ export interface MarketStreamState {
   feedMode: FeedMode;
   timeframe: TimeframeType;
   isSwitching: boolean;
+  alertsEnabled: boolean;
   markets: string[];
   activeSymbol: string;
   overview: Record<string, StrategyEvaluation>;
@@ -26,6 +40,7 @@ export interface MarketStreamState {
   signalLog: SignalLogEntry[];
   selectMarket: (symbol: string) => void;
   updateConfig: (nextFeed: FeedMode, nextTf: TimeframeType) => void;
+  toggleAlerts: () => void;
 }
 
 function upsertSignalLog(
@@ -41,6 +56,11 @@ function upsertSignalLog(
   return [incoming, ...prev].slice(0, 50);
 }
 
+function computeDistancePct(entry: number, level: number): number {
+  if (entry <= 0) return 0;
+  return Number(((Math.abs(entry - level) / entry) * 100).toFixed(2));
+}
+
 export function useMarketStream(): MarketStreamState {
   const [backendUrl, setBackendUrl] = useState<string>("");
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -48,11 +68,14 @@ export function useMarketStream(): MarketStreamState {
   const [error, setError] = useState<string | null>(null);
 
   const [feedMode, setFeedMode] = useState<FeedMode>("binance");
-  const [timeframe, setTimeframe] = useState<TimeframeType>("M5");
+  const [timeframe, setTimeframe] = useState<TimeframeType>("M15");
   const [isSwitching, setIsSwitching] = useState<boolean>(false);
+  const [alertsEnabled, setAlertsEnabled] = useState<boolean>(
+    loadInitialAlertsEnabled
+  );
 
   const [markets, setMarkets] = useState<string[]>([]);
-  const [activeSymbol, setActiveSymbol] = useState<string>("US500");
+  const [activeSymbol, setActiveSymbol] = useState<string>("GOLD");
   const [overview, setOverview] = useState<Record<string, StrategyEvaluation>>({});
   const [snapshot, setSnapshot] = useState<MarketSnapshot | null>(null);
   const [liveUpdate, setLiveUpdate] = useState<MarketUpdateEvent | null>(null);
@@ -60,10 +83,21 @@ export function useMarketStream(): MarketStreamState {
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeSymbolRef = useRef<string>(activeSymbol);
+  const alertsEnabledRef = useRef<boolean>(alertsEnabled);
+  const seenOpenSignalIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     activeSymbolRef.current = activeSymbol;
   }, [activeSymbol]);
+
+  useEffect(() => {
+    alertsEnabledRef.current = alertsEnabled;
+    try {
+      window.localStorage.setItem(ALERTS_STORAGE_KEY, String(alertsEnabled));
+    } catch {
+      // Ignorujemy błędy zapisu w localStorage
+    }
+  }, [alertsEnabled]);
 
   useEffect(() => {
     let cancelled = false;
@@ -99,6 +133,8 @@ export function useMarketStream(): MarketStreamState {
             symbol: msg.symbol,
             feed: msg.feed,
             timeframe: msg.timeframe,
+            signals_enabled: msg.signals_enabled,
+            htf_bias: msg.htf_bias,
             candles: msg.candles,
             indicators: msg.indicators,
             evaluation: msg.evaluation,
@@ -110,17 +146,50 @@ export function useMarketStream(): MarketStreamState {
           if (msg.symbol === activeSymbolRef.current) {
             setLiveUpdate({
               symbol: msg.symbol,
+              signals_enabled: msg.signals_enabled,
+              htf_bias: msg.htf_bias,
               candle: msg.candle,
               evaluation: msg.evaluation,
             });
           }
           break;
         case "signal_log":
-          if (Array.isArray(msg.signals)) setSignalLog(msg.signals);
+          if (Array.isArray(msg.signals)) {
+            for (const entry of msg.signals) {
+              seenOpenSignalIdsRef.current.add(entry.id);
+            }
+            setSignalLog(msg.signals);
+          }
           break;
         case "signal_event":
           if (msg.signal) {
-            setSignalLog((prev) => upsertSignalLog(prev, msg.signal));
+            const incoming = msg.signal;
+            const isNewLiveSignal =
+              incoming.outcome === "OPEN" &&
+              (incoming.signal === "BUY" || incoming.signal === "SELL") &&
+              !seenOpenSignalIdsRef.current.has(incoming.id);
+
+            seenOpenSignalIdsRef.current.add(incoming.id);
+            setSignalLog((prev) => upsertSignalLog(prev, incoming));
+
+            if (isNewLiveSignal && alertsEnabledRef.current) {
+              playSignalAlertTone(incoming.signal);
+              const slPct =
+                incoming.sl_pct ??
+                computeDistancePct(incoming.entry, incoming.stop_loss);
+              const tpPct =
+                incoming.tp_pct ??
+                computeDistancePct(incoming.entry, incoming.take_profit);
+              void window.gabtrade
+                ?.notifySignal({
+                  symbol: incoming.symbol,
+                  side: incoming.signal,
+                  slPct,
+                  tpPct,
+                  entry: incoming.entry,
+                })
+                .catch(() => {});
+            }
           }
           break;
         case "pong":
@@ -146,8 +215,11 @@ export function useMarketStream(): MarketStreamState {
         setMarkets(data.markets);
         applyConfigFields(data.feed, data.timeframe);
         if (data.markets.length > 0) {
-          setActiveSymbol(data.markets[0]);
-          activeSymbolRef.current = data.markets[0];
+          const initialSym = data.markets.includes("GOLD")
+            ? "GOLD"
+            : data.markets[0];
+          setActiveSymbol(initialSym);
+          activeSymbolRef.current = initialSym;
         }
 
         const wsUrl = url.replace(/^http/, "ws") + "/ws";
@@ -228,6 +300,10 @@ export function useMarketStream(): MarketStreamState {
     [feedMode, timeframe, isSwitching]
   );
 
+  const toggleAlerts = useCallback(() => {
+    setAlertsEnabled((prev) => !prev);
+  }, []);
+
   return {
     backendUrl,
     health,
@@ -236,6 +312,7 @@ export function useMarketStream(): MarketStreamState {
     feedMode,
     timeframe,
     isSwitching,
+    alertsEnabled,
     markets,
     activeSymbol,
     overview,
@@ -244,5 +321,6 @@ export function useMarketStream(): MarketStreamState {
     signalLog,
     selectMarket,
     updateConfig,
+    toggleAlerts,
   };
 }

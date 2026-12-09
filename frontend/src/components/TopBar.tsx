@@ -6,9 +6,11 @@ interface TopBarProps {
   feedMode: FeedMode;
   timeframe: TimeframeType;
   isSwitching: boolean;
+  alertsEnabled: boolean;
   backendUrl: string;
   wsStatus: string;
   onConfigChange: (nextFeed: FeedMode, nextTf: TimeframeType) => void;
+  onToggleAlerts: () => void;
 }
 
 export function TopBar({
@@ -16,9 +18,11 @@ export function TopBar({
   feedMode,
   timeframe,
   isSwitching,
+  alertsEnabled,
   backendUrl,
   wsStatus,
   onConfigChange,
+  onToggleAlerts,
 }: TopBarProps) {
   return (
     <header className="topbar">
@@ -62,6 +66,20 @@ export function TopBar({
             </button>
           ))}
         </div>
+
+        <button
+          type="button"
+          className={`alert-toggle-btn ${alertsEnabled ? "is-on" : "is-muted"}`}
+          aria-pressed={alertsEnabled}
+          onClick={onToggleAlerts}
+          title={
+            alertsEnabled
+              ? "Wycisz alerty dźwiękowe i powiadomienia desktopowe"
+              : "Włącz alerty dźwiękowe i powiadomienia desktopowe"
+          }
+        >
+          {alertsEnabled ? "🔔 Alerty ON" : "🔕 Wyciszono"}
+        </button>
 
         {isSwitching && <span className="switching-tag">Ładowanie...</span>}
       </div>

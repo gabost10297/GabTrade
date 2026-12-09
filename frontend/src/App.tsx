@@ -16,6 +16,7 @@ export function App() {
     feedMode,
     timeframe,
     isSwitching,
+    alertsEnabled,
     markets,
     activeSymbol,
     overview,
@@ -24,6 +25,7 @@ export function App() {
     signalLog,
     selectMarket,
     updateConfig,
+    toggleAlerts,
   } = useMarketStream();
 
   const activeEval: StrategyEvaluation | null =
@@ -31,16 +33,31 @@ export function App() {
       ? liveUpdate.evaluation
       : overview[activeSymbol] ?? snapshot?.evaluation ?? null;
 
+  const latestPrices: Record<string, number> = {};
+  for (const [sym, ev] of Object.entries(overview)) {
+    latestPrices[sym] = ev.price;
+  }
+  if (snapshot?.evaluation) {
+    const lastCandle = snapshot.candles[snapshot.candles.length - 1];
+    latestPrices[snapshot.symbol] =
+      lastCandle?.close ?? snapshot.evaluation.price;
+  }
+  if (liveUpdate) {
+    latestPrices[liveUpdate.symbol] = liveUpdate.candle.close;
+  }
+
   return (
     <div className="app-shell">
       <TopBar
-        version={health?.version ?? "0.2.0"}
+        version={health?.version ?? "0.3.0"}
         feedMode={feedMode}
         timeframe={timeframe}
         isSwitching={isSwitching}
+        alertsEnabled={alertsEnabled}
         backendUrl={backendUrl}
         wsStatus={wsStatus}
         onConfigChange={updateConfig}
+        onToggleAlerts={toggleAlerts}
       />
 
       {error && <div className="error-banner">Błąd połączenia: {error}</div>}
@@ -62,6 +79,7 @@ export function App() {
           <SignalLogPanel
             signalLog={signalLog}
             activeSymbol={activeSymbol}
+            latestPrices={latestPrices}
             onSelectMarket={selectMarket}
           />
         </aside>

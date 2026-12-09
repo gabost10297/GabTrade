@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from "electron";
+import { app, BrowserWindow, ipcMain, Notification } from "electron";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -81,6 +81,85 @@ ipcMain.handle("backend:config", (event) => {
     throw new Error("Untrusted IPC sender");
   }
   return { url: backendUrl, token: apiToken };
+});
+
+interface ValidatedSignalPayload {
+  symbol: string;
+  side: "BUY" | "SELL";
+  entry: number;
+  slPct?: number;
+  tpPct?: number;
+}
+
+function sanitizeSignalText(value: unknown, maxLen: number): string {
+  if (typeof value !== "string") return "";
+  return value.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, maxLen);
+}
+
+function validateSignalPayload(raw: unknown): ValidatedSignalPayload | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const candidate = raw as Record<string, unknown>;
+
+  const symbol = sanitizeSignalText(candidate.symbol, 16).toUpperCase();
+  if (!/^[A-Z0-9_-]{1,16}$/.test(symbol)) return null;
+
+  if (candidate.side !== "BUY" && candidate.side !== "SELL") return null;
+
+  if (
+    typeof candidate.entry !== "number" ||
+    !Number.isFinite(candidate.entry) ||
+    candidate.entry <= 0
+  ) {
+    return null;
+  }
+
+  const parsePct = (val: unknown): number | undefined => {
+    if (val === undefined || val === null) return undefined;
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 100) {
+      return undefined;
+    }
+    return val;
+  };
+
+  return {
+    symbol,
+    side: candidate.side,
+    entry: candidate.entry,
+    slPct: parsePct(candidate.slPct),
+    tpPct: parsePct(candidate.tpPct),
+  };
+}
+
+ipcMain.handle("signal:notify", (event, rawPayload: unknown) => {
+  const senderUrl = event.senderFrame?.url ?? "";
+  if (!isTrustedUrl(senderUrl)) {
+    throw new Error("Untrusted IPC sender");
+  }
+
+  const payload = validateSignalPayload(rawPayload);
+  if (!payload || !Notification.isSupported()) {
+    return false;
+  }
+
+  const title = sanitizeSignalText(
+    `GabTrade: ${payload.symbol} ${payload.side}`,
+    64
+  );
+  const parts = [`Entry ${payload.entry.toFixed(2)}`];
+  if (payload.slPct !== undefined) {
+    parts.push(`SL -${payload.slPct.toFixed(2)}%`);
+  }
+  if (payload.tpPct !== undefined) {
+    parts.push(`TP +${payload.tpPct.toFixed(2)}%`);
+  }
+  const body = sanitizeSignalText(parts.join(" | "), 160);
+
+  new Notification({
+    title,
+    body,
+    silent: true,
+  }).show();
+  return true;
 });
 
 app.whenReady().then(createWindow).catch((err) => {

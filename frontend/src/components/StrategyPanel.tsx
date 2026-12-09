@@ -15,6 +15,22 @@ export function StrategyPanel({ evaluation, timeframe }: StrategyPanelProps) {
     return <div className="empty-state">Oczekiwanie na dane strategii...</div>;
   }
 
+  const isPreview = evaluation.signals_enabled === false;
+  const hasLevels =
+    evaluation.entry !== null &&
+    evaluation.stop_loss !== null &&
+    evaluation.take_profit !== null &&
+    evaluation.entry > 0;
+
+  const slPct = hasLevels
+    ? (Math.abs(evaluation.entry! - evaluation.stop_loss!) / evaluation.entry!) *
+      100
+    : null;
+  const tpPct = hasLevels
+    ? (Math.abs(evaluation.take_profit! - evaluation.entry!) / evaluation.entry!) *
+      100
+    : null;
+
   return (
     <>
       <div className="panel-head">
@@ -31,13 +47,39 @@ export function StrategyPanel({ evaluation, timeframe }: StrategyPanelProps) {
         </span>
       </div>
 
+      {isPreview && (
+        <div className="preview-notice" role="status">
+          Tryb podglądu — sygnały wyłączone (oczekuje na osobną strategię)
+        </div>
+      )}
+
       <div className="reason-box">
         <div className="regime-row">
-          <span>Reżim:</span>
-          <strong>{REGIME_LABELS[evaluation.regime]}</strong>
+          <div className="regime-info">
+            <span>Reżim:</span>
+            <strong>{REGIME_LABELS[evaluation.regime]}</strong>
+          </div>
+          {evaluation.htf_bias && (
+            <span
+              className={`htf-badge htf-${evaluation.htf_bias.toLowerCase()}`}
+              title="Filtr kierunku z zamkniętych świec H1 (EMA20/EMA50)"
+            >
+              H1 Bias: {evaluation.htf_bias}
+            </span>
+          )}
         </div>
         <p>{evaluation.reason}</p>
       </div>
+
+      {slPct !== null && tpPct !== null && (
+        <div className="xstation-pct-bar" title="Dystanse procentowe pod kalkulator xStation">
+          <span className="pct-sl">
+            SL {slPct > 0 ? `-${slPct.toFixed(2)}%` : "0.00%"}
+          </span>
+          <span className="pct-sep">|</span>
+          <span className="pct-tp">TP +{tpPct.toFixed(2)}%</span>
+        </div>
+      )}
 
       <div className="levels-grid">
         <div className="level-card level-entry">
@@ -45,11 +87,23 @@ export function StrategyPanel({ evaluation, timeframe }: StrategyPanelProps) {
           <strong>{formatNumber(evaluation.entry)}</strong>
         </div>
         <div className="level-card level-sl">
-          <span>Stop Loss</span>
+          <div className="level-label-row">
+            <span>Stop Loss</span>
+            {slPct !== null && (
+              <small className="level-pct">
+                {slPct > 0 ? `-${slPct.toFixed(2)}%` : "0.00%"}
+              </small>
+            )}
+          </div>
           <strong>{formatNumber(evaluation.stop_loss)}</strong>
         </div>
         <div className="level-card level-tp">
-          <span>Take Profit</span>
+          <div className="level-label-row">
+            <span>Take Profit</span>
+            {tpPct !== null && (
+              <small className="level-pct">+{tpPct.toFixed(2)}%</small>
+            )}
+          </div>
           <strong>{formatNumber(evaluation.take_profit)}</strong>
         </div>
         <div className="level-card">

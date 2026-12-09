@@ -1,11 +1,12 @@
 export type SignalType = "BUY" | "SELL" | "WAIT";
+export type HtfBias = "UP" | "DOWN" | "NEUTRAL";
 export type RegimeType =
   | "TREND_UP"
   | "TREND_DOWN"
   | "RANGING"
   | "HIGH_SPREAD"
   | "OUT_OF_SESSION";
-export type SignalOutcome = "OPEN" | "WIN" | "LOSS";
+export type SignalOutcome = "OPEN" | "WIN" | "LOSS" | "BE";
 export type FeedMode = "binance" | "replay";
 export type TimeframeType = "M5" | "M15" | "H1";
 
@@ -66,6 +67,8 @@ export interface StrategyEvaluation {
   stop_loss: number | null;
   take_profit: number | null;
   risk_reward: number;
+  signals_enabled?: boolean;
+  htf_bias?: HtfBias | null;
   overlays: {
     ema_fast_point: LinePoint;
     ema_slow_point: LinePoint;
@@ -77,6 +80,8 @@ export interface MarketSnapshot {
   symbol: string;
   feed?: FeedMode;
   timeframe?: TimeframeType;
+  signals_enabled?: boolean;
+  htf_bias?: HtfBias | null;
   candles: CandleData[];
   indicators: {
     ema_fast: LinePoint[];
@@ -87,8 +92,18 @@ export interface MarketSnapshot {
 
 export interface MarketUpdateEvent {
   symbol: string;
+  signals_enabled?: boolean;
+  htf_bias?: HtfBias | null;
   candle: CandleData;
   evaluation: StrategyEvaluation;
+}
+
+export interface SignalNotificationPayload {
+  symbol: string;
+  side: "BUY" | "SELL";
+  slPct?: number;
+  tpPct?: number;
+  entry: number;
 }
 
 export interface SignalLogEntry {
@@ -103,7 +118,10 @@ export interface SignalLogEntry {
   risk_reward: number;
   confidence: number;
   reason: string;
+  sl_pct?: number;
+  tp_pct?: number;
   outcome: SignalOutcome;
+  is_breakeven?: boolean;
   exit_price: number | null;
   resolved_time: number | null;
   pnl_points: number | null;
@@ -137,6 +155,8 @@ export type WsServerMessage =
       symbol: string;
       feed?: FeedMode;
       timeframe?: TimeframeType;
+      signals_enabled?: boolean;
+      htf_bias?: HtfBias | null;
       candle: CandleData;
       evaluation: StrategyEvaluation;
     }

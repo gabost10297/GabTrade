@@ -23,15 +23,21 @@ export function MarketTabs({
       {markets.map((sym) => {
         const item = overview[sym];
         const isActive = sym === activeSymbol;
+        const isPreview = item?.signals_enabled === false;
         return (
           <button
             key={sym}
             type="button"
-            className={`market-tab ${isActive ? "active" : ""}`}
+            className={`market-tab ${isActive ? "active" : ""} ${
+              isPreview ? "is-preview" : ""
+            }`}
             onClick={() => onSelectMarket(sym)}
           >
             <div className="tab-header">
-              <span className="tab-symbol">{sym}</span>
+              <div className="tab-title-group">
+                <span className="tab-symbol">{sym}</span>
+                {isPreview && <span className="preview-badge">PODGLĄD</span>}
+              </div>
               <span
                 className={`signal-badge ${signalBadgeClass(
                   item?.signal ?? "WAIT"

@@ -8,9 +8,9 @@ from engine.markets import resolve_timezone
 from engine.models import MarketProfile, TimeframeType
 
 _TYPICAL_SPREADS: dict[str, float] = {
-    "US500": 0.02,
     "GOLD": 0.30,
-    "BTC": 1.00,
+    "US500": 0.02,
+    "US100": 0.03,
 }
 
 

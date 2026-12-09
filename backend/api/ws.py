@@ -104,6 +104,8 @@ class ConnectionManager:
                             "symbol": active_symbol,
                             "feed": self._engine.feed_mode,
                             "timeframe": self._engine.timeframe,
+                            "signals_enabled": evaluation.signals_enabled,
+                            "htf_bias": evaluation.htf_bias,
                             "candle": candle.to_chart_dict(),
                             "evaluation": evaluation.to_dict(),
                         },

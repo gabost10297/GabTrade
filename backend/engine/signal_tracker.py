@@ -19,6 +19,19 @@ def build_signal_entry(evaluation: StrategyEvaluation) -> SignalLogEntry | None:
     ):
         return None
 
+    if evaluation.entry > 0:
+        sl_pct = round(
+            abs(evaluation.entry - evaluation.stop_loss) / evaluation.entry * 100.0,
+            2,
+        )
+        tp_pct = round(
+            abs(evaluation.take_profit - evaluation.entry) / evaluation.entry * 100.0,
+            2,
+        )
+    else:
+        sl_pct = 0.0
+        tp_pct = 0.0
+
     return SignalLogEntry(
         id=f"{evaluation.symbol}-{evaluation.time}-{evaluation.signal}",
         time=evaluation.time,
@@ -31,13 +44,18 @@ def build_signal_entry(evaluation: StrategyEvaluation) -> SignalLogEntry | None:
         risk_reward=evaluation.risk_reward,
         confidence=evaluation.confidence,
         reason=evaluation.reason,
+        sl_pct=sl_pct,
+        tp_pct=tp_pct,
     )
 
 
 def resolve_signal_on_candle(
-    entry: SignalLogEntry, candle: Candle, digits: int
+    entry: SignalLogEntry,
+    candle: Candle,
+    digits: int,
+    break_even_r: float | None = None,
 ) -> bool:
-    """Rozlicza otwartą pozycję z uwzględnieniem kosztu spreadu (wyjście po Bid/Ask)."""
+    """Rozlicza otwartą pozycję z uwzględnieniem kosztu spreadu i opcjonalnego Break-Even."""
     if entry.outcome != "OPEN" or candle.time <= entry.time:
         return False
 
@@ -48,16 +66,26 @@ def resolve_signal_on_candle(
         bid_high = candle.high - half_spread
         hit_sl = bid_low <= entry.stop_loss
         hit_tp = bid_high >= entry.take_profit
+        best_exit = bid_high
         sign = 1.0
     else:  # SELL
         ask_high = candle.high + half_spread
         ask_low = candle.low + half_spread
         hit_sl = ask_high >= entry.stop_loss
         hit_tp = ask_low <= entry.take_profit
+        best_exit = ask_low
         sign = -1.0
 
-    # Konserwatywna kolejność: przy jednoczesnym dotknięciu SL i TP w tej samej świecy wygrywa SL
+    # Konserwatywna kolejność: najpierw sprawdzamy bieżący SL (pierwotny lub przestawiony na BE)
     if hit_sl:
+        if entry.is_breakeven:
+            entry.outcome = "BE"
+            entry.exit_price = entry.stop_loss
+            entry.resolved_time = candle.time
+            entry.pnl_points = 0.0
+            entry.pnl_r = 0.0
+            return True
+
         entry.outcome = "LOSS"
         entry.exit_price = entry.stop_loss
         entry.resolved_time = candle.time
@@ -73,14 +101,30 @@ def resolve_signal_on_candle(
         entry.pnl_r = round(entry.risk_reward, 2)
         return True
 
+    # Po sprawdzeniu pierwotnego SL i TP: aktywacja Break-Even po osiągnięciu +break_even_r * risk
+    if (
+        not entry.is_breakeven
+        and break_even_r is not None
+        and break_even_r > 0.0
+    ):
+        risk = (entry.entry - entry.stop_loss) * sign
+        if risk > 0.0 and ((best_exit - entry.entry) * sign) >= (break_even_r * risk) - 1e-9:
+            entry.stop_loss = entry.entry
+            entry.is_breakeven = True
+
     return False
 
 
 class SignalTracker:
     """Zarządza dziennikiem sygnałów oraz rozliczaniem aktywnych pozycji."""
 
-    def __init__(self, max_entries: int = 50) -> None:
+    def __init__(
+        self,
+        max_entries: int = 50,
+        break_even_r: float | None = None,
+    ) -> None:
         self._max_entries = max_entries
+        self._break_even_r = break_even_r
         self._entries: deque[SignalLogEntry] = deque(maxlen=max_entries)
 
     def clear(self) -> None:
@@ -102,7 +146,12 @@ class SignalTracker:
     ) -> list[SignalLogEntry]:
         resolved: list[SignalLogEntry] = []
         for entry in self._entries:
-            if entry.symbol == symbol and resolve_signal_on_candle(entry, candle, digits):
+            if entry.symbol == symbol and resolve_signal_on_candle(
+                entry,
+                candle,
+                digits,
+                break_even_r=self._break_even_r,
+            ):
                 resolved.append(entry)
         return resolved
 
@@ -134,6 +183,7 @@ class SignalTracker:
             open_sig.stop_loss,
             open_sig.take_profit,
             entry_title=f"ACTIVE {open_sig.signal}",
+            sl_title="BE" if open_sig.is_breakeven else "SL",
         )
         return evaluation
 

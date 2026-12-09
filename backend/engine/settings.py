@@ -40,8 +40,8 @@ def load_app_settings() -> AppSettings:
     default_feed: FeedMode = (
         "replay" if os.getenv("GABTRADE_FEED", "binance").lower() == "replay" else "binance"
     )
-    raw_tf = os.getenv("GABTRADE_TIMEFRAME", "M5").upper()
-    default_timeframe: TimeframeType = raw_tf if raw_tf in ("M5", "M15", "H1") else "M5"
+    raw_tf = os.getenv("GABTRADE_TIMEFRAME", "M15").upper()
+    default_timeframe: TimeframeType = raw_tf if raw_tf in ("M5", "M15", "H1") else "M15"
 
     allowed_origins = ("null",) if is_packaged else ("http://localhost:5173",)
     allowed_ws_origins = (

@@ -15,7 +15,7 @@ class BinanceFeed:
     def __init__(
         self,
         profiles: dict[str, MarketProfile],
-        timeframe: TimeframeType = "M5",
+        timeframe: TimeframeType = "M15",
         poll_interval_sec: float = 3.0,
         timeout_sec: float = 6.0,
         client: BinanceRestClient | None = None,
@@ -38,27 +38,45 @@ class BinanceFeed:
             logger.warning("Nie udało się pobrać spreadu dla %s: %s", profile.symbol, exc)
             return self._last_spread.get(profile.symbol, 0.0)
 
-    def _fetch_klines_sync(self, profile: MarketProfile, limit: int) -> list[Candle]:
+    def _fetch_klines_sync(
+        self,
+        profile: MarketProfile,
+        limit: int,
+        timeframe: TimeframeType | None = None,
+    ) -> list[Candle]:
         if not profile.binance_symbol:
             return []
         spread = self._fetch_spread_sync(profile)
         return self._client.fetch_latest_klines(
             profile=profile,
-            timeframe=self.timeframe,
+            timeframe=timeframe or self.timeframe,
             limit=limit,
             spread=spread,
         )
 
-    async def fetch_initial_history(self, symbol: str, count: int = 150) -> list[Candle]:
+    async def fetch_initial_history(
+        self,
+        symbol: str,
+        count: int = 150,
+        timeframe: TimeframeType | None = None,
+    ) -> list[Candle]:
         profile = self._profiles[symbol]
         safe_count = max(60, min(count, 500))
-        return await asyncio.to_thread(self._fetch_klines_sync, profile, safe_count)
+        return await asyncio.to_thread(
+            self._fetch_klines_sync, profile, safe_count, timeframe
+        )
 
-    async def fetch_latest(self, symbol: str) -> list[Candle]:
+    async def fetch_latest(
+        self,
+        symbol: str,
+        timeframe: TimeframeType | None = None,
+    ) -> list[Candle]:
         profile = self._profiles[symbol]
         try:
             # limit=3 gwarantuje, że nie przegapimy finalnej wersji zamkniętej świecy
-            return await asyncio.to_thread(self._fetch_klines_sync, profile, 3)
+            return await asyncio.to_thread(
+                self._fetch_klines_sync, profile, 3, timeframe
+            )
         except Exception as exc:
             logger.warning("Błąd odświeżania świec dla %s: %s", symbol, exc)
             return []

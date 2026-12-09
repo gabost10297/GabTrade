@@ -3,7 +3,7 @@ from typing import Any, Literal
 
 SignalType = Literal["BUY", "SELL", "WAIT"]
 RegimeType = Literal["TREND_UP", "TREND_DOWN", "RANGING", "HIGH_SPREAD", "OUT_OF_SESSION"]
-OutcomeType = Literal["OPEN", "WIN", "LOSS"]
+OutcomeType = Literal["OPEN", "WIN", "LOSS", "BE"]
 FeedMode = Literal["binance", "replay"]
 TimeframeType = Literal["M5", "M15", "H1"]
 BinanceMarketType = Literal["spot", "futures"]
@@ -13,6 +13,7 @@ BinanceMarketType = Literal["spot", "futures"]
 class MarketProfile:
     symbol: str
     atr_sl_multiplier: float = 1.5
+    sl_atr_mult: float = 1.5
     risk_reward: float = 2.0
     max_spread: float = 5.0
     digits: int = 2
@@ -22,6 +23,14 @@ class MarketProfile:
     session_start: str | None = None
     session_end: str | None = None
     session_weekdays: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6)
+    signals_enabled: bool = True
+    htf_filter: str = "off"
+
+    def __post_init__(self) -> None:
+        if self.sl_atr_mult == 1.5 and self.atr_sl_multiplier != 1.5:
+            self.sl_atr_mult = self.atr_sl_multiplier
+        elif self.atr_sl_multiplier == 1.5 and self.sl_atr_mult != 1.5:
+            self.atr_sl_multiplier = self.sl_atr_mult
 
 
 @dataclass(slots=True)
@@ -68,6 +77,8 @@ class StrategyEvaluation:
     stop_loss: float | None = None
     take_profit: float | None = None
     risk_reward: float = 2.0
+    signals_enabled: bool = True
+    htf_bias: str | None = None
     overlays: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -87,7 +98,10 @@ class SignalLogEntry:
     risk_reward: float
     confidence: float
     reason: str
+    sl_pct: float = 0.0
+    tp_pct: float = 0.0
     outcome: OutcomeType = "OPEN"
+    is_breakeven: bool = False
     exit_price: float | None = None
     resolved_time: int | None = None
     pnl_points: float | None = None
@@ -102,6 +116,7 @@ def build_price_lines(
     stop_loss: float,
     take_profit: float,
     entry_title: str,
+    sl_title: str = "SL",
 ) -> list[dict[str, Any]]:
     """Buduje jednolitą definicję linii poziomów cenowych (Entry, SL, TP) dla wykresu."""
     return [
@@ -114,7 +129,7 @@ def build_price_lines(
         },
         {
             "id": "sl",
-            "title": "SL",
+            "title": sl_title,
             "price": stop_loss,
             "color": "#ef4444",
             "style": "dashed",

@@ -1,21 +1,11 @@
 markets:
-  US500:
-    binance_symbol: SPYUSDT
-    binance_market: futures
-    atr_sl_multiplier: 1.5
-    risk_reward: 2.0
-    max_spread: 0.25
-    digits: 2
-    timezone: America/New_York
-    session_start: "09:30"
-    session_end: "16:00"
-    session_weekdays: [0, 1, 2, 3, 4]
-
   GOLD:
     binance_symbol: XAUUSDT
     binance_market: futures
-    atr_sl_multiplier: 1.5
-    risk_reward: 2.0
+    signals_enabled: true
+    sl_atr_mult: 2.25
+    rr: 3.0
+    htf_filter: "h1_ema20_50"
     max_spread: 1.2
     digits: 2
     timezone: UTC
@@ -23,14 +13,30 @@ markets:
     session_end: "20:00"
     session_weekdays: [0, 1, 2, 3, 4]
 
-  BTC:
-    binance_symbol: BTCUSDT
-    binance_market: spot
-    atr_sl_multiplier: 1.8
-    risk_reward: 2.2
-    max_spread: 25.0
+  US500:
+    binance_symbol: SPYUSDT
+    binance_market: futures
+    signals_enabled: false
+    sl_atr_mult: 1.5
+    rr: 2.0
+    htf_filter: "off"
+    max_spread: 0.25
     digits: 2
-    timezone: UTC
-    session_start: null
-    session_end: null
-    session_weekdays: [0, 1, 2, 3, 4, 5, 6]
+    timezone: America/New_York
+    session_start: "09:45"
+    session_end: "16:00"
+    session_weekdays: [0, 1, 2, 3, 4]
+
+  US100:
+    binance_symbol: QQQUSDT
+    binance_market: futures
+    signals_enabled: false
+    sl_atr_mult: 1.5
+    rr: 2.0
+    htf_filter: "off"
+    max_spread: 0.25
+    digits: 2
+    timezone: America/New_York
+    session_start: "09:45"
+    session_end: "16:00"
+    session_weekdays: [0, 1, 2, 3, 4]

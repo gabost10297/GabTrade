@@ -19,4 +19,6 @@ class Strategy(Protocol):
         is_closed: bool = True,
         in_session: bool = True,
         has_open_position: bool = False,
+        htf_bias: str | None = None,
+        sl_atr_mult: float | None = None,
     ) -> StrategyEvaluation: ...

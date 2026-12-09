@@ -20,9 +20,9 @@ class _FeedState:
 
 _DEFAULT_SPECS: dict[str, tuple[float, float, float, int]] = {
     # symbol: (cena_startowa, zmienność_świecy_M5, bazowy_spread, digits)
-    "US500": (590.0, 0.85, 0.06, 2),
     "GOLD": (2650.0, 3.2, 0.35, 2),
-    "BTC": (92000.0, 220.0, 10.0, 2),
+    "US500": (590.0, 0.85, 0.06, 2),
+    "US100": (510.0, 1.1, 0.08, 2),
 }
 
 
@@ -34,7 +34,7 @@ class ReplayFeed:
     def __init__(
         self,
         symbols: list[str],
-        timeframe: TimeframeType = "M5",
+        timeframe: TimeframeType = "M15",
         seed: int = 42,
         poll_interval_sec: float = 1.5,
     ) -> None:
@@ -43,9 +43,13 @@ class ReplayFeed:
         self._timeframe_sec = TIMEFRAME_SECONDS[timeframe]
         self._rng = random.Random(seed)
         self._states: dict[str, _FeedState] = {}
+        self._h1_states: dict[str, _FeedState] = {}
 
         scale = math.sqrt(self._timeframe_sec / 300.0)
-        now_aligned = (int(time.time()) // self._timeframe_sec) * self._timeframe_sec
+        h1_scale = math.sqrt(TIMEFRAME_SECONDS["H1"] / 300.0)
+        now_sec = int(time.time())
+        now_aligned = (now_sec // self._timeframe_sec) * self._timeframe_sec
+        h1_aligned = ((now_sec // 3600) * 3600) - 3600
 
         for idx, symbol in enumerate(symbols):
             base_price, step, base_spread, digits = _DEFAULT_SPECS.get(
@@ -57,6 +61,14 @@ class ReplayFeed:
                 base_spread=base_spread,
                 digits=digits,
                 last_time=now_aligned,
+                phase_offset=idx * 1.7,
+            )
+            self._h1_states[symbol] = _FeedState(
+                price=base_price,
+                step=step * h1_scale,
+                base_spread=base_spread,
+                digits=digits,
+                last_time=h1_aligned,
                 phase_offset=idx * 1.7,
             )
 
@@ -95,17 +107,40 @@ class ReplayFeed:
             is_closed=True,
         )
 
-    async def fetch_initial_history(self, symbol: str, count: int = 150) -> list[Candle]:
-        state = self._states[symbol]
+    async def fetch_initial_history(
+        self,
+        symbol: str,
+        count: int = 150,
+        timeframe: TimeframeType | None = None,
+    ) -> list[Candle]:
+        target_tf = timeframe or self.timeframe
+        if target_tf == "H1" and self.timeframe != "H1":
+            state = self._h1_states[symbol]
+            tf_sec = TIMEFRAME_SECONDS["H1"]
+        else:
+            state = self._states[symbol]
+            tf_sec = self._timeframe_sec
+
         end_time = state.last_time
-        start_time = end_time - (count - 1) * self._timeframe_sec
+        start_time = end_time - (count - 1) * tf_sec
 
         return [
-            self._build_candle(state, start_time + i * self._timeframe_sec)
+            self._build_candle(state, start_time + i * tf_sec)
             for i in range(count)
         ]
 
-    async def fetch_latest(self, symbol: str) -> list[Candle]:
-        state = self._states[symbol]
-        next_time = state.last_time + self._timeframe_sec
+    async def fetch_latest(
+        self,
+        symbol: str,
+        timeframe: TimeframeType | None = None,
+    ) -> list[Candle]:
+        target_tf = timeframe or self.timeframe
+        if target_tf == "H1" and self.timeframe != "H1":
+            state = self._h1_states[symbol]
+            tf_sec = TIMEFRAME_SECONDS["H1"]
+        else:
+            state = self._states[symbol]
+            tf_sec = self._timeframe_sec
+
+        next_time = state.last_time + tf_sec
         return [self._build_candle(state, next_time)]

@@ -27,11 +27,23 @@ class CandleStore:
         self,
         db_path: Path | str | None = None,
         retention_days: int = DEFAULT_RETENTION_DAYS,
+        read_only: bool = False,
     ) -> None:
         self.db_path = resolve_db_path(db_path)
         self.retention_days = max(1, retention_days)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
 
+        if read_only:
+            if not self.db_path.exists():
+                raise FileNotFoundError(f"Brak bazy SQLite: {self.db_path}")
+            ro_uri = f"file:{self.db_path}?mode=ro"
+            if not os.access(self.db_path.parent, os.W_OK):
+                ro_uri = f"{ro_uri}&immutable=1"
+            self._conn = sqlite3.connect(ro_uri, uri=True, timeout=30.0)
+            self._conn.execute("PRAGMA temp_store = MEMORY;")
+            return
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self._configure_db()
         self._create_schema()

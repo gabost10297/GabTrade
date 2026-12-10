@@ -40,7 +40,7 @@ class EmailSettings:
     smtp_app_password: str = ""
     email_to: str = ""
     max_per_day: int = 20
-    notify_close: bool = False
+    notify_close: bool = True
 
     def __repr__(self) -> str:
         masked = "***" if self.smtp_app_password else ""
@@ -77,7 +77,7 @@ def load_email_settings() -> EmailSettings:
         smtp_app_password=os.getenv("SMTP_APP_PASSWORD", "").strip(),
         email_to=email_to,
         max_per_day=max(1, _parse_int_env("EMAIL_MAX_PER_DAY", 20)),
-        notify_close=_parse_bool_env("EMAIL_NOTIFY_CLOSE", default=False),
+        notify_close=_parse_bool_env("EMAIL_NOTIFY_CLOSE", default=True),
     )
 
 

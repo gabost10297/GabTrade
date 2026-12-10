@@ -1082,7 +1082,7 @@ class EmailNotifierTests(unittest.TestCase):
         enabled: bool = True,
         smtp_port: int = 465,
         max_per_day: int = 20,
-        notify_close: bool = False,
+        notify_close: bool = True,
         password: str = "abcd-efgh-ijkl-mnop",
     ) -> EmailSettings:
         return EmailSettings(
@@ -2160,6 +2160,620 @@ class DualProfileV032Tests(unittest.TestCase):
             # B-SWING dla tego samego timestampu nie jest blokowane przez A-INTRADAY
             self.assertTrue(asyncio.run(notifier.notify_signal(sig_b2, prof_b, "UP", "M15")))
             self.assertEqual(smtp_inst.send_message.call_count, 3)
+
+
+class PersistentDaemonV033Tests(unittest.TestCase):
+    @staticmethod
+    def _email_settings(max_per_day: int = 20) -> EmailSettings:
+        return EmailSettings(
+            enabled=True,
+            smtp_host="smtp.gmail.com",
+            smtp_port=465,
+            smtp_user="sender@gmail.com",
+            smtp_app_password="app-secret-password",
+            email_to="alerts@gmail.com",
+            max_per_day=max_per_day,
+            notify_close=True,
+        )
+
+    @staticmethod
+    def _build_uptrend_m15(end_ts: int, count: int = 260, base_price: float = 2500.0) -> list[Candle]:
+        bars: list[Candle] = []
+        price = base_price
+        start_ts = end_ts - (count * 900)
+        for i in range(count):
+            open_p = price
+            close_p = price + (0.6 if i % 4 != 3 else -0.4)
+            bars.append(
+                Candle(
+                    time=start_ts + i * 900,
+                    open=round(open_p, 2),
+                    high=round(max(open_p, close_p) + 0.3, 2),
+                    low=round(min(open_p, close_p) - 0.3, 2),
+                    close=round(close_p, 2),
+                    volume=200.0,
+                    spread=0.1,
+                    is_closed=True,
+                )
+            )
+            price = close_p
+        return bars
+
+    @staticmethod
+    def _build_uptrend_h1(end_ts: int, count: int = 260) -> list[Candle]:
+        h1_start = (end_ts - (end_ts % 3600)) - count * 3600
+        return [
+            Candle(
+                time=h1_start + i * 3600,
+                open=round(2200.0 + i * 1.2, 2),
+                high=round(2201.0 + i * 1.2, 2),
+                low=round(2199.5 + i * 1.2, 2),
+                close=round(2200.8 + i * 1.2, 2),
+                volume=1000.0,
+                spread=0.2,
+                is_closed=True,
+            )
+            for i in range(count)
+        ]
+
+    def test_persist_open_dual_profiles_and_restore_after_restart(self) -> None:
+        import asyncio
+        from datetime import datetime, timezone
+        from unittest.mock import MagicMock, patch
+
+        # Wtorek 2026-12-08 14:00 UTC -> w sesji zarówno A-INTRADAY (<=16:00), jak i B-SWING (<=20:00)
+        t_1400 = int(datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc).timestamp())
+        warmup_m15 = self._build_uptrend_m15(t_1400, count=250)
+        ema20_val = ema_series([c.close for c in warmup_m15], 20)[-1]
+        pb_1400 = Candle(
+            time=t_1400,
+            open=round(ema20_val + 0.1, 2),
+            high=round(ema20_val + 0.5, 2),
+            low=round(ema20_val - 0.1, 2),
+            close=round(ema20_val + 0.4, 2),
+            volume=200.0,
+            spread=0.1,
+            is_closed=True,
+        )
+        # Świeca po wejściu w zakresie SL/TP (brak rozliczenia)
+        hold_1415 = Candle(
+            time=t_1400 + 900,
+            open=pb_1400.close,
+            high=pb_1400.close + 0.3,
+            low=pb_1400.close - 0.2,
+            close=pb_1400.close + 0.1,
+            volume=200.0,
+            spread=0.1,
+            is_closed=True,
+        )
+        h1_candles = self._build_uptrend_h1(t_1400 + 3600, count=260)
+
+        class FeedRun1:
+            mode = "binance"
+            timeframe = "M15"
+            poll_interval_sec = 3.0
+
+            async def fetch_initial_history(self, symbol: str, count: int = 150, timeframe: str | None = None) -> list[Candle]:
+                return list(h1_candles[:255] if timeframe == "H1" else warmup_m15)
+
+            async def fetch_latest(self, symbol: str, timeframe: str | None = None) -> list[Candle]:
+                return [h1_candles[-1]] if timeframe == "H1" else [warmup_m15[-1]]
+
+            async def fetch_history_range(self, symbol: str, start_sec: int, end_sec: int, timeframe: str | None = None) -> list[Candle]:
+                src = h1_candles if timeframe == "H1" else warmup_m15
+                return [c for c in src if start_sec <= c.time <= end_sec]
+
+        class FeedRun2:
+            mode = "binance"
+            timeframe = "M15"
+            poll_interval_sec = 3.0
+
+            async def fetch_initial_history(self, symbol: str, count: int = 150, timeframe: str | None = None) -> list[Candle]:
+                return list(h1_candles if timeframe == "H1" else (warmup_m15 + [pb_1400, hold_1415]))
+
+            async def fetch_latest(self, symbol: str, timeframe: str | None = None) -> list[Candle]:
+                return [h1_candles[-1]] if timeframe == "H1" else [hold_1415]
+
+            async def fetch_history_range(self, symbol: str, start_sec: int, end_sec: int, timeframe: str | None = None) -> list[Candle]:
+                src = h1_candles if timeframe == "H1" else (warmup_m15 + [pb_1400, hold_1415])
+                return [c for c in src if start_sec <= c.time <= end_sec]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "daemon.db"
+            with patch("engine.email_notifier.smtplib.SMTP_SSL") as mock_ssl:
+                smtp_inst = MagicMock()
+                mock_ssl.return_value.__enter__.return_value = smtp_inst
+
+                # Run 1: otwiera oba profile A-INTRADAY i B-SWING i zapisuje je jako OPEN w SQLite
+                store1 = CandleStore(db_path=db_path)
+                notifier1 = EmailNotifier(self._email_settings(), store=store1)
+                engine1 = StrategyEngine(
+                    config_path=get_resource_path("config/markets.yaml"),
+                    email_notifier=notifier1,
+                    store=store1,
+                )
+                feed1 = FeedRun1()
+                engine1._build_feed = lambda _m, _tf: feed1  # type: ignore[method-assign]
+                asyncio.run(engine1.initialize())
+
+                feed1.fetch_latest = lambda symbol, timeframe=None: asyncio.sleep(0, result=[h1_candles[-1]] if timeframe == "H1" else [pb_1400])  # type: ignore[method-assign]
+                _, changed1 = asyncio.run(engine1.step_all())
+                self.assertEqual({s.profile_id for s in changed1}, {"A-INTRADAY", "B-SWING"})
+                self.assertEqual(smtp_inst.send_message.call_count, 1)  # Zbiorczy [A+B]
+
+                open_in_db = store1.load_open_tracked_signals()
+                self.assertEqual(len(open_in_db), 2)
+                self.assertEqual({s.profile_id for s in open_in_db}, {"A-INTRADAY", "B-SWING"})
+                store1.close()
+
+                # Run 2 ("restart" silnika): odtwarza oba OPEN z SQLite; brak maili bo nadal w zakresie
+                store2 = CandleStore(db_path=db_path)
+                notifier2 = EmailNotifier(self._email_settings(), store=store2)
+                engine2 = StrategyEngine(
+                    config_path=get_resource_path("config/markets.yaml"),
+                    email_notifier=notifier2,
+                    store=store2,
+                )
+                engine2._build_feed = lambda _m, _tf: FeedRun2()  # type: ignore[method-assign]
+                asyncio.run(engine2.initialize())
+
+                self.assertIsNotNone(engine2._trackers["GOLD:A-INTRADAY"].get_open_signal("GOLD"))
+                self.assertIsNotNone(engine2._trackers["GOLD:B-SWING"].get_open_signal("GOLD"))
+                self.assertEqual(len(engine2.get_signal_log(limit=50)), 2)
+                self.assertEqual(smtp_inst.send_message.call_count, 1)  # Brak dodatkowych maili!
+                store2.close()
+
+    def test_overnight_gap_recovery_tp_sends_single_update_noc_and_range_stays_open(self) -> None:
+        import asyncio
+        from datetime import date, datetime, timezone
+        from unittest.mock import MagicMock, patch
+
+        # Wtorek 2026-12-08 17:00 UTC (B-SWING otwarty)
+        t_open = int(datetime(2026, 12, 8, 17, 0, tzinfo=timezone.utc).timestamp())
+        # Noc 2026-12-09 02:00 UTC -> B-SWING uderza w TP
+        t_tp = int(datetime(2026, 12, 9, 2, 0, tzinfo=timezone.utc).timestamp())
+        t_now = int(datetime(2026, 12, 9, 8, 0, tzinfo=timezone.utc).timestamp())
+
+        warmup_m15 = self._build_uptrend_m15(t_open, count=260)
+        h1_candles = self._build_uptrend_h1(t_now + 3600, count=270)
+
+        # W trakcie nocy jedna ze świec jest bardzo wysoka (wybija TP=2690.0), ale wcześniej w zakresie
+        in_range_bars = [
+            Candle(
+                time=t_open + i * 900,
+                open=2650.0,
+                high=2654.0,
+                low=2648.0,
+                close=2652.0,
+                volume=200.0,
+                spread=0.1,
+                is_closed=True,
+            )
+            for i in range(1, 20)
+        ]
+        tp_bar = Candle(
+            time=t_tp,
+            open=2652.0,
+            high=2695.0,
+            low=2651.0,
+            close=2692.0,
+            volume=300.0,
+            spread=0.1,
+            is_closed=True,
+        )
+        post_bars = [
+            Candle(
+                time=t_tp + i * 900,
+                open=2692.0,
+                high=2693.0,
+                low=2690.0,
+                close=2691.0,
+                volume=200.0,
+                spread=0.1,
+                is_closed=True,
+            )
+            for i in range(1, 25)
+        ]
+
+        class GapFeed:
+            mode = "binance"
+            timeframe = "M15"
+            poll_interval_sec = 3.0
+
+            def __init__(self, m15_seq: list[Candle]) -> None:
+                self._m15 = m15_seq
+
+            async def fetch_initial_history(self, symbol: str, count: int = 150, timeframe: str | None = None) -> list[Candle]:
+                return list(h1_candles if timeframe == "H1" else self._m15[-count:])
+
+            async def fetch_latest(self, symbol: str, timeframe: str | None = None) -> list[Candle]:
+                return [h1_candles[-1]] if timeframe == "H1" else [self._m15[-1]]
+
+            async def fetch_history_range(self, symbol: str, start_sec: int, end_sec: int, timeframe: str | None = None) -> list[Candle]:
+                src = h1_candles if timeframe == "H1" else self._m15
+                return [c for c in src if start_sec <= c.time <= end_sec]
+
+        open_swing = SignalLogEntry(
+            id=f"GOLD-B-SWING-{t_open}-BUY",
+            time=t_open,
+            symbol="GOLD",
+            strategy="PullbackStrategy",
+            signal="BUY",
+            entry=2650.0,
+            stop_loss=2640.0,
+            take_profit=2680.0,
+            risk_reward=3.0,
+            confidence=0.85,
+            reason="Odbicie wzrostowe",
+            profile_id="B-SWING",
+            profile_label="B — SWING",
+            eod_close_utc=None,
+            sl_pct=0.38,
+            tp_pct=1.13,
+        )
+
+        # Przypadek A: cena zostaje w zakresie -> B-SWING pozostaje OPEN i brak maila
+        with tempfile.TemporaryDirectory() as tmpdir_range:
+            db_range = Path(tmpdir_range) / "range.db"
+            with CandleStore(db_path=db_range) as store_r:
+                store_r.upsert_candles("GOLD", "M15", warmup_m15)
+                store_r.upsert_tracked_signal(open_swing)
+                with patch("engine.email_notifier.smtplib.SMTP_SSL") as mock_ssl:
+                    smtp_inst = MagicMock()
+                    mock_ssl.return_value.__enter__.return_value = smtp_inst
+                    notifier_r = EmailNotifier(
+                        self._email_settings(),
+                        utc_date_provider=lambda: date(2026, 12, 9),
+                        store=store_r,
+                    )
+                    engine_r = StrategyEngine(
+                        config_path=get_resource_path("config/markets.yaml"),
+                        email_notifier=notifier_r,
+                        store=store_r,
+                    )
+                    seq_r = warmup_m15 + in_range_bars
+                    engine_r._build_feed = lambda _m, _tf: GapFeed(seq_r)  # type: ignore[method-assign]
+                    asyncio.run(engine_r.initialize())
+
+                    self.assertEqual(smtp_inst.send_message.call_count, 0)
+                    still_open = store_r.load_open_tracked_signals()
+                    self.assertEqual(len(still_open), 1)
+                    self.assertEqual(still_open[0].outcome, "OPEN")
+
+        # Przypadek B: B-SWING w nocy trafia TP -> zmienia status na WIN, wysyła 1 mail [UPDATE - NOC],
+        # a drugi restart NIE duplikuje tego maila!
+        with tempfile.TemporaryDirectory() as tmpdir_tp:
+            db_tp = Path(tmpdir_tp) / "tp.db"
+            seq_tp = warmup_m15 + in_range_bars + [tp_bar] + post_bars
+            fixed_day = date(2026, 12, 9)
+
+            with patch("engine.email_notifier.smtplib.SMTP_SSL") as mock_ssl:
+                smtp_inst = MagicMock()
+                mock_ssl.return_value.__enter__.return_value = smtp_inst
+
+                # Restart 1 po nocy
+                with CandleStore(db_path=db_tp) as store1:
+                    store1.upsert_candles("GOLD", "M15", warmup_m15)
+                    store1.upsert_tracked_signal(open_swing)
+                    notifier1 = EmailNotifier(
+                        self._email_settings(),
+                        utc_date_provider=lambda: fixed_day,
+                        store=store1,
+                    )
+                    engine1 = StrategyEngine(
+                        config_path=get_resource_path("config/markets.yaml"),
+                        email_notifier=notifier1,
+                        store=store1,
+                    )
+                    engine1._build_feed = lambda _m, _tf: GapFeed(seq_tp)  # type: ignore[method-assign]
+                    asyncio.run(engine1.initialize())
+
+                    self.assertEqual(smtp_inst.send_message.call_count, 1)
+                    sent_msg = smtp_inst.send_message.call_args[0][0]
+                    self.assertEqual(
+                        sent_msg["Subject"],
+                        "[GABTRADE][UPDATE - NOC][B-SWING] GOLD BUY zamknięty: WIN (+3.00R)",
+                    )
+                    plain_body = sent_msg.get_body(preferencelist=("plain",)).get_content()
+                    self.assertIn("2650.00", plain_body)
+                    self.assertIn("2680.00", plain_body)
+                    self.assertIn("Slot profilu B-SWING jest znów wolny", plain_body)
+
+                    self.assertEqual(store1.load_open_tracked_signals(), [])
+                    closed_rows = store1.load_recent_closed_tracked_signals(limit=10)
+                    self.assertEqual(len(closed_rows), 1)
+                    self.assertEqual(closed_rows[0].outcome, "WIN")
+                    self.assertEqual(closed_rows[0].closed_at, t_tp)
+                    self.assertEqual(closed_rows[0].exit_price, 2680.0)
+                    self.assertEqual(closed_rows[0].pnl_r, 3.0)
+                    self.assertIsNone(engine1._trackers["GOLD:B-SWING"].get_open_signal("GOLD"))
+
+                # Restart 2: brak ponownego maila, licznik sent_today pamiętany z SQLite
+                with CandleStore(db_path=db_tp) as store2:
+                    notifier2 = EmailNotifier(
+                        self._email_settings(),
+                        utc_date_provider=lambda: fixed_day,
+                        store=store2,
+                    )
+                    self.assertEqual(notifier2.get_status()["sent_today"], 1)
+                    engine2 = StrategyEngine(
+                        config_path=get_resource_path("config/markets.yaml"),
+                        email_notifier=notifier2,
+                        store=store2,
+                    )
+                    engine2._build_feed = lambda _m, _tf: GapFeed(seq_tp)  # type: ignore[method-assign]
+                    asyncio.run(engine2.initialize())
+
+                    self.assertEqual(smtp_inst.send_message.call_count, 1)  # Nadal 1!
+                    self.assertEqual(notifier2.get_status()["sent_today"], 1)
+
+    def test_intraday_eod_close_2130_utc_during_gap_sets_eod_close_and_sends_status_email(self) -> None:
+        import asyncio
+        from datetime import date, datetime, timezone
+        from unittest.mock import MagicMock, patch
+
+        t_open = int(datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc).timestamp())
+        t_2130 = int(datetime(2026, 12, 8, 21, 30, tzinfo=timezone.utc).timestamp())
+        t_next = int(datetime(2026, 12, 9, 7, 0, tzinfo=timezone.utc).timestamp())
+
+        warmup_m15 = self._build_uptrend_m15(t_open, count=260)
+        h1_candles = self._build_uptrend_h1(t_next + 3600, count=270)
+
+        gap_bars: list[Candle] = []
+        ts = t_open + 900
+        while ts <= t_next:
+            close_px = 2655.0 if ts == t_2130 else 2652.0
+            gap_bars.append(
+                Candle(
+                    time=ts,
+                    open=2651.0,
+                    high=2656.0,
+                    low=2649.0,
+                    close=close_px,
+                    volume=200.0,
+                    spread=0.2,
+                    is_closed=True,
+                )
+            )
+            ts += 900
+        full_seq = warmup_m15 + gap_bars
+
+        class EodGapFeed:
+            mode = "binance"
+            timeframe = "M15"
+            poll_interval_sec = 3.0
+
+            async def fetch_initial_history(self, symbol: str, count: int = 150, timeframe: str | None = None) -> list[Candle]:
+                return list(h1_candles if timeframe == "H1" else full_seq[-count:])
+
+            async def fetch_latest(self, symbol: str, timeframe: str | None = None) -> list[Candle]:
+                return [h1_candles[-1]] if timeframe == "H1" else [full_seq[-1]]
+
+            async def fetch_history_range(self, symbol: str, start_sec: int, end_sec: int, timeframe: str | None = None) -> list[Candle]:
+                src = h1_candles if timeframe == "H1" else full_seq
+                return [c for c in src if start_sec <= c.time <= end_sec]
+
+        open_intraday = SignalLogEntry(
+            id=f"GOLD-A-INTRADAY-{t_open}-BUY",
+            time=t_open,
+            symbol="GOLD",
+            strategy="PullbackStrategy",
+            signal="BUY",
+            entry=2650.0,
+            stop_loss=2640.0,
+            take_profit=2670.0,
+            risk_reward=2.0,
+            confidence=0.82,
+            reason="Odbicie wzrostowe",
+            profile_id="A-INTRADAY",
+            profile_label="A — INTRADAY",
+            eod_close_utc="21:30",
+            sl_pct=0.38,
+            tp_pct=0.75,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "eod.db"
+            with CandleStore(db_path=db_path) as store:
+                store.upsert_candles("GOLD", "M15", warmup_m15)
+                store.upsert_tracked_signal(open_intraday)
+
+                with patch("engine.email_notifier.smtplib.SMTP_SSL") as mock_ssl:
+                    smtp_inst = MagicMock()
+                    mock_ssl.return_value.__enter__.return_value = smtp_inst
+                    notifier = EmailNotifier(
+                        self._email_settings(),
+                        utc_date_provider=lambda: date(2026, 12, 9),
+                        store=store,
+                    )
+                    engine = StrategyEngine(
+                        config_path=get_resource_path("config/markets.yaml"),
+                        email_notifier=notifier,
+                        store=store,
+                    )
+                    engine._build_feed = lambda _m, _tf: EodGapFeed()  # type: ignore[method-assign]
+                    asyncio.run(engine.initialize())
+
+                    self.assertEqual(smtp_inst.send_message.call_count, 1)
+                    sent_msg = smtp_inst.send_message.call_args[0][0]
+                    self.assertIn("[GABTRADE][UPDATE - NOC][A-INTRADAY] GOLD BUY zamknięty: EOD_CLOSE", sent_msg["Subject"])
+
+                    closed = store.load_recent_closed_tracked_signals(limit=10)
+                    self.assertEqual(len(closed), 1)
+                    self.assertEqual(closed[0].outcome, "EOD_CLOSE")
+                    self.assertEqual(closed[0].closed_at, t_2130)
+                    self.assertTrue(closed[0].is_time_exit)
+                    # close=2655.0 - half_spread(0.1) = 2654.90 -> +4.90 pkt / 10.0 risk = +0.49R
+                    self.assertEqual(closed[0].exit_price, 2654.9)
+                    self.assertEqual(closed[0].pnl_r, 0.49)
+
+    def test_gap_recovery_never_opens_historical_entries_and_persists_email_quota(self) -> None:
+        import asyncio
+        from datetime import date, datetime, timezone
+        from unittest.mock import MagicMock, patch
+
+        # Luka zawiera idealną świecę pullbackową z sesji — nie wolno otworzyć historycznej pozycji ani wysłać maila wejścia!
+        t_base = int(datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc).timestamp())
+        warmup_m15 = self._build_uptrend_m15(t_base, count=260)
+        ema20_val = ema_series([c.close for c in warmup_m15], 20)[-1]
+        historical_pullback = Candle(
+            time=t_base + 900,  # 12:15 UTC (w sesji!)
+            open=round(ema20_val + 0.1, 2),
+            high=round(ema20_val + 0.5, 2),
+            low=round(ema20_val - 0.1, 2),
+            close=round(ema20_val + 0.4, 2),
+            volume=200.0,
+            spread=0.1,
+            is_closed=True,
+        )
+        later_bars = [
+            Candle(
+                time=t_base + i * 900,
+                open=historical_pullback.close,
+                high=historical_pullback.close + 0.3,
+                low=historical_pullback.close - 0.2,
+                close=historical_pullback.close + 0.1,
+                volume=200.0,
+                spread=0.1,
+                is_closed=True,
+            )
+            for i in range(2, 12)
+        ]
+        full_seq = warmup_m15 + [historical_pullback] + later_bars
+        h1_candles = self._build_uptrend_h1(later_bars[-1].time + 3600, count=270)
+
+        class SleepRecoveryFeed:
+            mode = "binance"
+            timeframe = "M15"
+            poll_interval_sec = 3.0
+
+            def __init__(self) -> None:
+                self.use_after_sleep = False
+
+            async def fetch_initial_history(self, symbol: str, count: int = 150, timeframe: str | None = None) -> list[Candle]:
+                if timeframe == "H1":
+                    return list(h1_candles)
+                return list(warmup_m15 if not self.use_after_sleep else full_seq[-count:])
+
+            async def fetch_latest(self, symbol: str, timeframe: str | None = None) -> list[Candle]:
+                if timeframe == "H1":
+                    return [h1_candles[-1]]
+                return [warmup_m15[-1]] if not self.use_after_sleep else later_bars[-3:]
+
+            async def fetch_history_range(self, symbol: str, start_sec: int, end_sec: int, timeframe: str | None = None) -> list[Candle]:
+                src = h1_candles if timeframe == "H1" else full_seq
+                return [c for c in src if start_sec <= c.time <= end_sec]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "quota.db"
+            fixed_day = date(2026, 12, 8)
+            with patch("engine.email_notifier.smtplib.SMTP_SSL") as mock_ssl:
+                smtp_inst = MagicMock()
+                mock_ssl.return_value.__enter__.return_value = smtp_inst
+
+                # 1. Start przed uśpieniem + symulacja wybudzenia (luka w fetch_latest > 45 min)
+                with CandleStore(db_path=db_path) as store1:
+                    notifier1 = EmailNotifier(
+                        self._email_settings(max_per_day=2),
+                        utc_date_provider=lambda: fixed_day,
+                        store=store1,
+                    )
+                    feed = SleepRecoveryFeed()
+                    engine1 = StrategyEngine(
+                        config_path=get_resource_path("config/markets.yaml"),
+                        email_notifier=notifier1,
+                        store=store1,
+                    )
+                    engine1._build_feed = lambda _m, _tf: feed  # type: ignore[method-assign]
+                    asyncio.run(engine1.initialize())
+
+                    # Po wybudzeniu pojawia się luka czasowa zawierająca historical_pullback
+                    feed.use_after_sleep = True
+                    _, changed_gap = asyncio.run(engine1.step_all())
+                    self.assertEqual(changed_gap, [])
+                    self.assertEqual(store1.load_open_tracked_signals(), [])
+                    self.assertEqual(engine1.get_signal_log(limit=50), [])
+                    self.assertEqual(smtp_inst.send_message.call_count, 0)
+
+                    # 2. Sprawdzenie trwałego limitu sent_today w email_alert_log po restarcie
+                    gold = engine1._profiles["GOLD"].signal_profiles()[0]
+                    sig1 = SignalLogEntry(
+                        id="GOLD-A-INTRADAY-1000-BUY",
+                        time=1000,
+                        symbol="GOLD",
+                        strategy="PullbackStrategy",
+                        signal="BUY",
+                        entry=2650.0,
+                        stop_loss=2640.0,
+                        take_profit=2670.0,
+                        risk_reward=2.0,
+                        confidence=0.8,
+                        reason="test1",
+                        profile_id="A-INTRADAY",
+                    )
+                    sig2 = SignalLogEntry(
+                        id="GOLD-A-INTRADAY-2000-BUY",
+                        time=2000,
+                        symbol="GOLD",
+                        strategy="PullbackStrategy",
+                        signal="BUY",
+                        entry=2650.0,
+                        stop_loss=2640.0,
+                        take_profit=2670.0,
+                        risk_reward=2.0,
+                        confidence=0.8,
+                        reason="test2",
+                        profile_id="A-INTRADAY",
+                    )
+                    sig3 = SignalLogEntry(
+                        id="GOLD-A-INTRADAY-3000-BUY",
+                        time=3000,
+                        symbol="GOLD",
+                        strategy="PullbackStrategy",
+                        signal="BUY",
+                        entry=2650.0,
+                        stop_loss=2640.0,
+                        take_profit=2670.0,
+                        risk_reward=2.0,
+                        confidence=0.8,
+                        reason="test3",
+                        profile_id="A-INTRADAY",
+                    )
+                    self.assertTrue(asyncio.run(notifier1.notify_signal(sig1, gold, "UP", "M15")))
+                    self.assertEqual(notifier1.get_status()["sent_today"], 1)
+
+                # Restart notifiers na tej samej bazie SQLite: pamięta sent_today=1 i blokuje po 2/2
+                with CandleStore(db_path=db_path) as store2:
+                    notifier2 = EmailNotifier(
+                        self._email_settings(max_per_day=2),
+                        utc_date_provider=lambda: fixed_day,
+                        store=store2,
+                    )
+                    self.assertEqual(notifier2.get_status()["sent_today"], 1)
+                    # Duplikat sig1 po restarcie jest zablokowany przez email_alert_log
+                    self.assertFalse(asyncio.run(notifier2.notify_signal(sig1, gold, "UP", "M15")))
+                    # sig2 mieści się (2/2), sig3 jest zablokowany przez limit dzienny
+                    self.assertTrue(asyncio.run(notifier2.notify_signal(sig2, gold, "UP", "M15")))
+                    self.assertFalse(asyncio.run(notifier2.notify_signal(sig3, gold, "UP", "M15")))
+                    self.assertEqual(notifier2.get_status()["sent_today"], 2)
+
+                # Izolacja trybu replay: brak zapisów do tracked_signals / email_alert_log
+                with CandleStore(db_path=db_path) as store3:
+                    replay_notifier = EmailNotifier(
+                        self._email_settings(max_per_day=20),
+                        utc_date_provider=lambda: fixed_day,
+                        store=store3,
+                    )
+                    replay_engine = StrategyEngine(
+                        config_path=get_resource_path("config/markets.yaml"),
+                        feed_mode="replay",
+                        email_notifier=replay_notifier,
+                        store=store3,
+                    )
+                    asyncio.run(replay_engine.initialize())
+                    asyncio.run(replay_engine.step_all())
+                    self.assertEqual(store3.load_open_tracked_signals(), [])
+                    self.assertEqual(store3.count_email_alerts_for_date(fixed_day.isoformat()), 2)
 
 
 if __name__ == "__main__":

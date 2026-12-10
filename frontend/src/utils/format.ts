@@ -45,7 +45,7 @@ export function signalBadgeClass(signal: SignalType): string {
 export function outcomeBadgeClass(outcome: SignalOutcome): string {
   if (outcome === "WIN") return "outcome-win";
   if (outcome === "LOSS") return "outcome-loss";
-  if (outcome === "BE") return "outcome-be";
+  if (outcome === "BE" || outcome === "EOD_CLOSE") return "outcome-be";
   return "outcome-open";
 }
 
@@ -55,6 +55,9 @@ export function outcomeLabel(item: SignalLogEntry): string {
   }
   if (item.outcome === "LOSS") {
     return `STRATA (${formatSigned(item.pnl_r, 1)}R)`;
+  }
+  if (item.outcome === "EOD_CLOSE") {
+    return `EOD (${formatSigned(item.pnl_r, 2)}R)`;
   }
   if (item.outcome === "BE") {
     return "BE (0.0R)";

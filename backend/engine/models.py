@@ -3,7 +3,7 @@ from typing import Any, Literal
 
 SignalType = Literal["BUY", "SELL", "WAIT"]
 RegimeType = Literal["TREND_UP", "TREND_DOWN", "RANGING", "HIGH_SPREAD", "OUT_OF_SESSION"]
-OutcomeType = Literal["OPEN", "WIN", "LOSS", "BE"]
+OutcomeType = Literal["OPEN", "WIN", "LOSS", "BE", "EOD_CLOSE"]
 FeedMode = Literal["binance", "replay"]
 TimeframeType = Literal["M5", "M15", "H1"]
 BinanceMarketType = Literal["spot", "futures"]

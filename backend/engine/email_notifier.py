@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from datetime import date, datetime, timezone
 from email.message import EmailMessage
 
+from .candle_store import CandleStore
 from .markets import resolve_timezone
 from .models import MarketProfile, SignalLogEntry, TimeframeType
 from .settings import EmailSettings
@@ -43,16 +44,22 @@ class EmailNotifier:
         *,
         utc_date_provider: Callable[[], date] | None = None,
         monotonic_provider: Callable[[], float] | None = None,
+        store: CandleStore | None = None,
     ) -> None:
         self._settings = settings
         self._utc_date_provider = utc_date_provider or (
             lambda: datetime.now(timezone.utc).date()
         )
         self._monotonic = monotonic_provider or time.monotonic
+        self._store = store
 
         self._counter_date: date = self._utc_date_provider()
-        self._sent_today: int = 0
-        self._sent_keys: set[tuple[str, str, str, int]] = set()
+        self._sent_today: int = (
+            self._store.count_email_alerts_for_date(self._counter_date.isoformat())
+            if self._store is not None
+            else 0
+        )
+        self._sent_keys: set[str] = set()
         self._last_test_monotonic: float | None = None
 
     def _roll_daily_counter_if_needed(self) -> None:
@@ -60,6 +67,8 @@ class EmailNotifier:
         if today != self._counter_date:
             self._counter_date = today
             self._sent_today = 0
+        if self._store is not None:
+            self._sent_today = self._store.count_email_alerts_for_date(today.isoformat())
 
     def _mask_secret(self, text: str) -> str:
         secret = self._settings.smtp_app_password
@@ -370,8 +379,10 @@ class EmailNotifier:
         signal_entry: SignalLogEntry,
         market_profile: MarketProfile,
         timeframe: TimeframeType,
+        *,
+        is_gap_recovery: bool = False,
     ) -> EmailMessage:
-        """Buduje krótkie powiadomienie o zamknięciu pozycji (WIN/LOSS)."""
+        """Buduje jednoznaczny e-mail statusowy o zamknięciu pozycji (WIN/LOSS/BE/EOD_CLOSE)."""
         digits = market_profile.digits
         pnl_r = signal_entry.pnl_r if signal_entry.pnl_r is not None else 0.0
         pnl_pts = signal_entry.pnl_points if signal_entry.pnl_points is not None else 0.0
@@ -381,34 +392,99 @@ class EmailNotifier:
             else "—"
         )
         warsaw_tz = resolve_timezone("Europe/Warsaw")
-        resolved_ts = signal_entry.resolved_time or signal_entry.time
-        resolved_str = datetime.fromtimestamp(resolved_ts, tz=warsaw_tz).strftime(
+        opened_str = datetime.fromtimestamp(signal_entry.time, tz=warsaw_tz).strftime(
+            "%Y-%m-%d %H:%M %Z"
+        )
+        closed_ts = (
+            signal_entry.closed_at
+            or signal_entry.resolved_time
+            or signal_entry.time
+        )
+        closed_str = datetime.fromtimestamp(closed_ts, tz=warsaw_tz).strftime(
             "%Y-%m-%d %H:%M %Z"
         )
 
         pid = signal_entry.profile_id or market_profile.profile_id
-        prefix = f"[GABTRADE][{pid}]" if pid else "[GABTRADE]"
+        profile_display = (
+            signal_entry.profile_label
+            or market_profile.profile_label
+            or pid
+            or "DOMYŚLNY"
+        )
+        update_tag = "UPDATE - NOC" if is_gap_recovery else "UPDATE"
+        prefix = (
+            f"[GABTRADE][{update_tag}][{pid}]"
+            if pid
+            else f"[GABTRADE][{update_tag}]"
+        )
         subject = (
             f"{prefix} {signal_entry.symbol} {signal_entry.signal} "
-            f"ZAMKNIĘTO: {signal_entry.outcome} ({pnl_r:+.2f}R)"
+            f"zamknięty: {signal_entry.outcome} ({pnl_r:+.2f}R)"
         )
-        plain_body = "\n".join(
-            [
-                f"Zamknięcie pozycji {signal_entry.symbol} ({signal_entry.signal}, {timeframe})",
-                f"Wynik: {signal_entry.outcome} | {pnl_r:+.2f}R ({pnl_pts:+.{digits}f} pkt)",
-                f"Entry: {signal_entry.entry:.{digits}f} -> Exit: {exit_px}",
-                f"Czas zamknięcia: {resolved_str}",
-            ]
+
+        recovery_note = (
+            "Zamknięcie nastąpiło podczas wyłączonego/uśpionego PC (wykryto przy nadrabianiu przerwy)."
+            if is_gap_recovery
+            else None
         )
-        color = "#4ade80" if signal_entry.outcome == "WIN" else "#f87171"
-        html_body = (
-            f"<html><body style='font-family:Arial,sans-serif;background:#0f172a;color:#e2e8f0;padding:16px;'>"
-            f"<div style='max-width:520px;margin:0 auto;background:#1e293b;border-radius:8px;padding:16px;border:1px solid #334155;'>"
-            f"<h3 style='margin:0 0 8px;color:{color};'>{html.escape(signal_entry.symbol)} {html.escape(signal_entry.signal)} — {html.escape(signal_entry.outcome)} ({pnl_r:+.2f}R)</h3>"
-            f"<p style='margin:0 0 6px;font-size:13px;'>Entry: {signal_entry.entry:.{digits}f} → Exit: {html.escape(exit_px)} ({pnl_pts:+.{digits}f} pkt)</p>"
-            f"<p style='margin:0;font-size:12px;color:#94a3b8;'>Interwał: {html.escape(timeframe)} | Czas: {html.escape(resolved_str)}</p>"
-            f"</div></body></html>"
+        slot_label = pid or "domyślnego"
+        slot_notice = f"Slot profilu {slot_label} jest znów wolny i gotowy na kolejne sygnały."
+
+        plain_lines = [
+            f"GabTrade — Status zamknięcia pozycji {signal_entry.symbol} {signal_entry.signal}",
+            f"Profil:            {profile_display}",
+            f"Interwał:          {timeframe}",
+            f"Wynik:             {signal_entry.outcome} | {pnl_r:+.2f}R ({pnl_pts:+.{digits}f} pkt)",
+            f"Entry:             {signal_entry.entry:.{digits}f}",
+            f"Exit:              {exit_px}",
+            f"Czas otwarcia:     {opened_str}",
+            f"Czas zamknięcia:   {closed_str}",
+        ]
+        if recovery_note:
+            plain_lines.append(f"Tryb odzyskiwania: {recovery_note}")
+        plain_lines.extend(["", slot_notice])
+        plain_body = "\n".join(plain_lines)
+
+        if signal_entry.outcome == "WIN" or (
+            signal_entry.outcome == "EOD_CLOSE" and pnl_r > 0
+        ):
+            color = "#4ade80"
+        elif signal_entry.outcome == "LOSS" or (
+            signal_entry.outcome == "EOD_CLOSE" and pnl_r < 0
+        ):
+            color = "#f87171"
+        else:
+            color = "#38bdf8"
+
+        recovery_html = (
+            f'<div style="background:#0f172a;border-left:4px solid #f59e0b;border-radius:6px;'
+            f'padding:8px 12px;margin:10px 0;font-size:12px;color:#fde68a;">'
+            f"{html.escape(recovery_note)}</div>"
+            if recovery_note
+            else ""
         )
+        html_body = f"""<!doctype html>
+<html lang="pl">
+  <body style="font-family:Arial,sans-serif;background:#0f172a;color:#e2e8f0;padding:16px;">
+    <div style="max-width:540px;margin:0 auto;background:#1e293b;border-radius:10px;padding:18px;border:1px solid #334155;">
+      <h3 style="margin:0 0 8px;color:{color};">[{html.escape(update_tag)}] {html.escape(signal_entry.symbol)} {html.escape(signal_entry.signal)} — {html.escape(signal_entry.outcome)} ({pnl_r:+.2f}R)</h3>
+      <p style="margin:0 0 10px;font-size:12px;color:#94a3b8;">Profil: <strong style="color:#f8fafc;">{html.escape(profile_display)}</strong> | Interwał: {html.escape(timeframe)}</p>
+      {recovery_html}
+      <div style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px;margin-bottom:12px;">
+        <table style="width:100%;border-collapse:collapse;font-size:13px;">
+          <tr><td style="padding:3px 0;color:#94a3b8;">Entry</td><td style="text-align:right;color:#38bdf8;font-weight:700;">{signal_entry.entry:.{digits}f}</td></tr>
+          <tr><td style="padding:3px 0;color:#94a3b8;">Exit</td><td style="text-align:right;color:{color};font-weight:700;">{html.escape(exit_px)}</td></tr>
+          <tr><td style="padding:3px 0;color:#94a3b8;">Wynik</td><td style="text-align:right;color:{color};font-weight:700;">{pnl_r:+.2f}R ({pnl_pts:+.{digits}f} pkt)</td></tr>
+          <tr><td style="padding:3px 0;color:#94a3b8;">Otwarcie</td><td style="text-align:right;color:#cbd5e1;">{html.escape(opened_str)}</td></tr>
+          <tr><td style="padding:3px 0;color:#94a3b8;">Zamknięcie</td><td style="text-align:right;color:#f8fafc;font-weight:600;">{html.escape(closed_str)}</td></tr>
+        </table>
+      </div>
+      <div style="background:#0f172a;border-left:4px solid #22c55e;border-radius:6px;padding:8px 12px;font-size:12px;color:#e2e8f0;">
+        {html.escape(slot_notice)}
+      </div>
+    </div>
+  </body>
+</html>"""
         return self._build_base_message(subject, plain_body, html_body)
 
     def _send_message_sync(self, msg: EmailMessage) -> None:
@@ -434,10 +510,18 @@ class EmailNotifier:
         else:
             raise ValueError(f"Nieobsługiwany port SMTP: {port} (obsługiwane: 465, 587)")
 
-    def _reserve_send_slot(self, dedup_key: tuple[str, str, str, int]) -> bool:
+    def _is_duplicate_key(self, dedup_key: str) -> bool:
+        if dedup_key in self._sent_keys:
+            return True
+        if self._store is not None and self._store.has_email_alert(dedup_key):
+            self._sent_keys.add(dedup_key)
+            return True
+        return False
+
+    def _reserve_send_slot(self, dedup_key: str) -> bool:
         if not self._settings.enabled or not self._settings.is_configured:
             return False
-        if dedup_key in self._sent_keys:
+        if self._is_duplicate_key(dedup_key):
             return False
 
         self._roll_daily_counter_if_needed()
@@ -446,13 +530,41 @@ class EmailNotifier:
                 "Przekroczono dzienny limit alertów e-mail (%s/%s) — pomijam %s",
                 self._sent_today,
                 self._settings.max_per_day,
-                dedup_key[0],
+                dedup_key,
             )
             return False
 
         self._sent_keys.add(dedup_key)
         self._sent_today += 1
         return True
+
+    def _commit_send(
+        self,
+        dedup_key: str,
+        *,
+        kind: str,
+        symbol: str,
+        profile_id: str | None,
+    ) -> None:
+        if self._store is not None:
+            today_str = self._utc_date_provider().isoformat()
+            self._store.record_email_alert(
+                dedup_key,
+                today_str,
+                kind=kind,
+                symbol=symbol,
+                profile_id=profile_id,
+            )
+            self._sent_today = self._store.count_email_alerts_for_date(today_str)
+
+    def _rollback_send_slot(self, dedup_key: str) -> None:
+        self._sent_keys.discard(dedup_key)
+        if self._store is not None:
+            self._sent_today = self._store.count_email_alerts_for_date(
+                self._utc_date_provider().isoformat()
+            )
+        else:
+            self._sent_today = max(0, self._sent_today - 1)
 
     async def notify_signal(
         self,
@@ -466,10 +578,7 @@ class EmailNotifier:
             return False
         profile_key = signal_entry.profile_id or market_profile.profile_id or "DEFAULT"
         dedup_key = (
-            signal_entry.symbol,
-            profile_key,
-            signal_entry.signal,
-            signal_entry.time,
+            f"open:{signal_entry.symbol}:{profile_key}:{signal_entry.signal}:{signal_entry.time}"
         )
         if not self._reserve_send_slot(dedup_key):
             return False
@@ -482,6 +591,12 @@ class EmailNotifier:
         )
         try:
             await asyncio.to_thread(self._send_message_sync, msg)
+            self._commit_send(
+                dedup_key,
+                kind="open",
+                symbol=signal_entry.symbol,
+                profile_id=profile_key,
+            )
             logger.info(
                 "Wysłano alert e-mail: %s [%s] %s (%s)",
                 signal_entry.symbol,
@@ -491,6 +606,7 @@ class EmailNotifier:
             )
             return True
         except Exception as exc:
+            self._rollback_send_slot(dedup_key)
             safe_err = self._mask_secret(str(exc))
             logger.warning(
                 "Błąd wysyłki alertu e-mail dla %s (%s): %s",
@@ -511,7 +627,7 @@ class EmailNotifier:
         """Wysyła pojedynczy zbiorczy e-mail [A+B] dla jednoczesnych sygnałów A-INTRADAY i B-SWING."""
         if not market_profile.signals_enabled:
             return False
-        dedup_key = (signal_a.symbol, "A+B", signal_a.signal, signal_a.time)
+        dedup_key = f"open:{signal_a.symbol}:A+B:{signal_a.signal}:{signal_a.time}"
         if not self._reserve_send_slot(dedup_key):
             return False
 
@@ -524,6 +640,12 @@ class EmailNotifier:
         )
         try:
             await asyncio.to_thread(self._send_message_sync, msg)
+            self._commit_send(
+                dedup_key,
+                kind="open_ab",
+                symbol=signal_a.symbol,
+                profile_id="A+B",
+            )
             logger.info(
                 "Wysłano zbiorczy alert e-mail [A+B]: %s %s (%s)",
                 signal_a.symbol,
@@ -532,6 +654,7 @@ class EmailNotifier:
             )
             return True
         except Exception as exc:
+            self._rollback_send_slot(dedup_key)
             safe_err = self._mask_secret(str(exc))
             logger.warning(
                 "Błąd wysyłki zbiorczego alertu e-mail dla %s (%s): %s",
@@ -584,23 +707,19 @@ class EmailNotifier:
         signal_entry: SignalLogEntry,
         market_profile: MarketProfile,
         timeframe: TimeframeType,
+        *,
+        is_gap_recovery: bool = False,
     ) -> bool:
-        """Wysyła opcjonalne powiadomienie przy zamknięciu pozycji WIN/LOSS."""
+        """Wysyła statusowy e-mail o zamknięciu pozycji (WIN/LOSS/BE/EOD_CLOSE)."""
         if not self._settings.notify_close:
             return False
         if not market_profile.signals_enabled:
             return False
-        if signal_entry.outcome not in ("WIN", "LOSS"):
+        if signal_entry.outcome not in ("WIN", "LOSS", "BE", "EOD_CLOSE"):
             return False
 
-        resolved_ts = signal_entry.resolved_time or signal_entry.time
         profile_key = signal_entry.profile_id or market_profile.profile_id or "DEFAULT"
-        dedup_key = (
-            signal_entry.symbol,
-            profile_key,
-            f"CLOSE_{signal_entry.outcome}",
-            resolved_ts,
-        )
+        dedup_key = f"close:{signal_entry.symbol}:{profile_key}:{signal_entry.time}"
         if not self._reserve_send_slot(dedup_key):
             return False
 
@@ -608,11 +727,28 @@ class EmailNotifier:
             signal_entry=signal_entry,
             market_profile=market_profile,
             timeframe=timeframe,
+            is_gap_recovery=is_gap_recovery,
         )
         try:
             await asyncio.to_thread(self._send_message_sync, msg)
+            self._commit_send(
+                dedup_key,
+                kind="close",
+                symbol=signal_entry.symbol,
+                profile_id=profile_key,
+            )
+            logger.info(
+                "Wysłano mail statusowy [%s]: %s [%s] %s -> %s (%+.2fR)",
+                "UPDATE - NOC" if is_gap_recovery else "UPDATE",
+                signal_entry.symbol,
+                profile_key,
+                signal_entry.signal,
+                signal_entry.outcome,
+                signal_entry.pnl_r or 0.0,
+            )
             return True
         except Exception as exc:
+            self._rollback_send_slot(dedup_key)
             safe_err = self._mask_secret(str(exc))
             logger.warning(
                 "Błąd wysyłki e-maila zamknięcia dla %s (%s): %s",

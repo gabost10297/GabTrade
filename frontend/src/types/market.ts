@@ -6,7 +6,7 @@ export type RegimeType =
   | "RANGING"
   | "HIGH_SPREAD"
   | "OUT_OF_SESSION";
-export type SignalOutcome = "OPEN" | "WIN" | "LOSS" | "BE";
+export type SignalOutcome = "OPEN" | "WIN" | "LOSS" | "BE" | "EOD_CLOSE";
 export type FeedMode = "binance" | "replay";
 export type TimeframeType = "M5" | "M15" | "H1";
 

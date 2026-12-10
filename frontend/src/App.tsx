@@ -53,7 +53,7 @@ export function App() {
   return (
     <div className="app-shell">
       <TopBar
-        version={health?.version ?? "0.3.2"}
+        version={health?.version ?? "0.3.3"}
         feedMode={feedMode}
         timeframe={timeframe}
         isSwitching={isSwitching}

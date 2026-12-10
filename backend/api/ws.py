@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -9,6 +10,8 @@ from engine.settings import AppSettings
 from engine.strategy_engine import StrategyEngine
 
 from .auth import is_valid_token
+
+logger = logging.getLogger("gabtrade.ws")
 
 
 class ConnectionManager:
@@ -45,7 +48,7 @@ class ConnectionManager:
         return {"type": "snapshot", **self._engine.get_snapshot(symbol)}
 
     def _signal_log_payload(self) -> dict[str, Any]:
-        return {"type": "signal_log", "signals": self._engine.get_signal_log()}
+        return {"type": "signal_log", "signals": self._engine.get_signal_log(limit=50)}
 
     def _config_updated_payload(self) -> dict[str, Any]:
         return {
@@ -82,7 +85,11 @@ class ConnectionManager:
     async def feed_loop(self) -> None:
         while True:
             await asyncio.sleep(self._engine.poll_interval_sec)
-            updates, changed_signals = await self._engine.step_all()
+            try:
+                updates, changed_signals = await self._engine.step_all()
+            except Exception as exc:
+                logger.exception("Błąd cyklu feed_loop (kontynuuję w tle): %s", exc)
+                continue
             if not self._subscriptions:
                 continue
 

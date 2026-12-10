@@ -1,5 +1,7 @@
 import argparse
 import asyncio
+import logging
+import sys
 from contextlib import asynccontextmanager
 
 import uvicorn
@@ -7,16 +9,33 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api import ConnectionManager, create_api_router
+from engine.candle_store import CandleStore
 from engine.email_notifier import EmailNotifier
 from engine.settings import AppSettings, get_resource_path, load_app_settings
 from engine.strategy_engine import StrategyEngine
 
-APP_VERSION = "0.3.2"
+APP_VERSION = "0.3.3"
+
+logger = logging.getLogger("gabtrade.server")
+
+
+def _configure_logging() -> None:
+    pkg_logger = logging.getLogger("gabtrade")
+    pkg_logger.setLevel(logging.INFO)
+    if not pkg_logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        )
+        pkg_logger.addHandler(handler)
+    pkg_logger.propagate = False
 
 
 def create_app(settings: AppSettings | None = None) -> FastAPI:
+    _configure_logging()
     active_settings = settings or load_app_settings()
-    email_notifier = EmailNotifier(active_settings.email)
+    store = CandleStore()
+    email_notifier = EmailNotifier(active_settings.email, store=store)
 
     engine = StrategyEngine(
         config_path=get_resource_path("config/markets.yaml"),
@@ -25,6 +44,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         replay_interval_sec=active_settings.replay_interval_sec,
         binance_poll_sec=active_settings.binance_poll_sec,
         email_notifier=email_notifier,
+        store=store,
     )
     ws_manager = ConnectionManager(
         engine=engine,
@@ -34,8 +54,16 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        logger.info(
+            "Uruchamianie GabTrade Engine v%s (feed=%s, timeframe=%s, db=%s)",
+            APP_VERSION,
+            active_settings.default_feed,
+            active_settings.default_timeframe,
+            store.db_path,
+        )
         await engine.initialize()
         task = asyncio.create_task(ws_manager.feed_loop())
+        logger.info("Headless daemon uruchomiony — pętla tła aktywna bez UI")
         try:
             yield
         finally:
@@ -44,6 +72,9 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 await task
             except asyncio.CancelledError:
                 pass
+            engine.close()
+            store.close()
+            logger.info("GabTrade Engine zatrzymany")
 
     application = FastAPI(
         title="GabTrade Engine",

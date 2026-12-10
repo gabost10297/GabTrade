@@ -66,6 +66,36 @@ class BinanceFeed:
             self._fetch_klines_sync, profile, safe_count, timeframe
         )
 
+    def _fetch_range_sync(
+        self,
+        profile: MarketProfile,
+        start_sec: int,
+        end_sec: int,
+        timeframe: TimeframeType | None = None,
+    ) -> list[Candle]:
+        if not profile.binance_symbol or start_sec > end_sec:
+            return []
+        spread = self._fetch_spread_sync(profile)
+        return self._client.fetch_historical_range(
+            profile=profile,
+            timeframe=timeframe or self.timeframe,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            spread=spread,
+        )
+
+    async def fetch_history_range(
+        self,
+        symbol: str,
+        start_sec: int,
+        end_sec: int,
+        timeframe: TimeframeType | None = None,
+    ) -> list[Candle]:
+        profile = self._profiles[symbol]
+        return await asyncio.to_thread(
+            self._fetch_range_sync, profile, start_sec, end_sec, timeframe
+        )
+
     async def fetch_latest(
         self,
         symbol: str,

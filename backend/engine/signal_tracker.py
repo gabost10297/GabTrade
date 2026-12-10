@@ -55,20 +55,14 @@ def close_signal_on_candle_close(
     digits: int,
     risk_points: float,
 ) -> None:
-    """Zamyka otwartą pozycję po cenie close świecy z uwzględnieniem połowy spreadu."""
+    """Zamyka otwartą pozycję po cenie close świecy z uwzględnieniem połowy spreadu (EOD_CLOSE)."""
     half_spread = candle.spread / 2.0
     sign = 1.0 if entry.signal == "BUY" else -1.0
     exit_price = round(candle.close - (sign * half_spread), digits)
     pnl_points_raw = (exit_price - entry.entry) * sign
     pnl_r_raw = pnl_points_raw / risk_points if risk_points > 0.0 else 0.0
 
-    if pnl_r_raw > 1e-9:
-        entry.outcome = "WIN"
-    elif pnl_r_raw < -1e-9:
-        entry.outcome = "LOSS"
-    else:
-        entry.outcome = "BE"
-
+    entry.outcome = "EOD_CLOSE"
     entry.exit_price = exit_price
     entry.resolved_time = candle.time
     entry.closed_at = candle.time
@@ -231,8 +225,17 @@ class SignalTracker:
         self._entries.clear()
 
     def extend_sorted(self, entries: list[SignalLogEntry]) -> None:
-        ordered = sorted(entries, key=lambda item: (item.time, item.symbol))
-        for item in ordered[-self._max_entries :]:
+        deduped: dict[str, SignalLogEntry] = {item.id: item for item in entries}
+        ordered = sorted(deduped.values(), key=lambda item: (item.time, item.symbol))
+        open_items = [item for item in ordered if item.outcome == "OPEN"]
+        closed_items = [item for item in ordered if item.outcome != "OPEN"]
+        closed_quota = max(0, self._max_entries - len(open_items))
+        kept_closed = closed_items[-closed_quota:] if closed_quota > 0 else []
+        merged = sorted(
+            kept_closed + open_items,
+            key=lambda item: (item.time, item.symbol),
+        )
+        for item in merged[-self._max_entries :]:
             self._entries.append(item)
 
     def get_open_signal(self, symbol: str) -> SignalLogEntry | None:

@@ -63,9 +63,21 @@ export function SignalLogPanel({
 }: SignalLogPanelProps) {
   const { winsCount, lossesCount, beCount, winRate, totalR } = useMemo(() => {
     const resolved = signalLog.filter((item) => item.outcome !== "OPEN");
-    const wins = resolved.filter((item) => item.outcome === "WIN").length;
-    const losses = resolved.filter((item) => item.outcome === "LOSS").length;
-    const be = resolved.filter((item) => item.outcome === "BE").length;
+    const wins = resolved.filter(
+      (item) =>
+        item.outcome === "WIN" ||
+        (item.outcome === "EOD_CLOSE" && (item.pnl_r ?? 0) > 0)
+    ).length;
+    const losses = resolved.filter(
+      (item) =>
+        item.outcome === "LOSS" ||
+        (item.outcome === "EOD_CLOSE" && (item.pnl_r ?? 0) < 0)
+    ).length;
+    const be = resolved.filter(
+      (item) =>
+        item.outcome === "BE" ||
+        (item.outcome === "EOD_CLOSE" && (item.pnl_r ?? 0) === 0)
+    ).length;
     const sumR = resolved.reduce((acc, item) => acc + (item.pnl_r ?? 0), 0);
     return {
       winsCount: wins,
@@ -158,6 +170,9 @@ export function SignalLogPanel({
 
                 <div className="signal-log-pcts">
                   <span className="pct-sl">SL -{slPct.toFixed(2)}%</span>
+                  {" "}
+                  <span className="pct-sep" aria-hidden="true">|</span>
+                  {" "}
                   <span className="pct-tp">TP +{tpPct.toFixed(2)}%</span>
                 </div>
 

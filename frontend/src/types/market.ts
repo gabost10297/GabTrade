@@ -7,7 +7,6 @@ export type RegimeType =
   | "HIGH_SPREAD"
   | "OUT_OF_SESSION";
 export type SignalOutcome = "OPEN" | "WIN" | "LOSS" | "BE" | "EOD_CLOSE";
-export type FeedMode = "binance" | "replay";
 export type TimeframeType = "M5" | "M15" | "H1";
 
 export interface BackendConfig {
@@ -32,7 +31,6 @@ export interface HealthResponse {
   version: string;
   packaged: boolean;
   markets: string[];
-  feed?: FeedMode;
   timeframe?: TimeframeType;
 }
 
@@ -79,6 +77,8 @@ export interface StrategyEvaluation {
   stop_loss: number | null;
   take_profit: number | null;
   risk_reward: number;
+  profile_risk_rewards?: number[];
+  active_risk_rewards?: number[];
   signals_enabled?: boolean;
   htf_bias?: HtfBias | null;
   profile_id?: string | null;
@@ -93,9 +93,10 @@ export interface StrategyEvaluation {
 
 export interface MarketSnapshot {
   symbol: string;
-  feed?: FeedMode;
   timeframe?: TimeframeType;
+  strategy_timeframe?: TimeframeType;
   signals_enabled?: boolean;
+  profile_risk_rewards?: number[];
   htf_bias?: HtfBias | null;
   candles: CandleData[];
   indicators: {
@@ -107,6 +108,7 @@ export interface MarketSnapshot {
 
 export interface MarketUpdateEvent {
   symbol: string;
+  timeframe?: TimeframeType;
   signals_enabled?: boolean;
   htf_bias?: HtfBias | null;
   candle: CandleData;
@@ -152,17 +154,10 @@ export type WsServerMessage =
       type: "welcome";
       version: string;
       markets: string[];
-      feed?: FeedMode;
-      timeframe?: TimeframeType;
-    }
-  | {
-      type: "config_updated";
-      feed?: FeedMode;
       timeframe?: TimeframeType;
     }
   | {
       type: "overview";
-      feed?: FeedMode;
       timeframe?: TimeframeType;
       markets: Record<string, StrategyEvaluation>;
     }
@@ -172,7 +167,6 @@ export type WsServerMessage =
   | {
       type: "market_update";
       symbol: string;
-      feed?: FeedMode;
       timeframe?: TimeframeType;
       signals_enabled?: boolean;
       htf_bias?: HtfBias | null;

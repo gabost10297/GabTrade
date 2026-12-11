@@ -285,6 +285,7 @@ class SignalTracker:
         evaluation.entry = open_sig.entry
         evaluation.stop_loss = open_sig.stop_loss
         evaluation.take_profit = open_sig.take_profit
+        evaluation.risk_reward = open_sig.risk_reward
         evaluation.overlays["price_lines"] = build_price_lines(
             open_sig.entry,
             open_sig.stop_loss,

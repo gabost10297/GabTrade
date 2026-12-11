@@ -1,6 +1,6 @@
 from typing import Protocol
 
-from .models import Candle, FeedMode, TimeframeType
+from .models import Candle, TimeframeType
 
 TIMEFRAME_SECONDS: dict[TimeframeType, int] = {
     "M5": 300,
@@ -16,7 +16,6 @@ BINANCE_INTERVALS: dict[TimeframeType, str] = {
 
 
 class MarketFeed(Protocol):
-    mode: FeedMode
     timeframe: TimeframeType
     poll_interval_sec: float
 

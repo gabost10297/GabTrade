@@ -12,11 +12,16 @@ import {
   MarketSnapshot,
   MarketUpdateEvent,
   PriceLineOverlay,
+  TimeframeType,
 } from "../types/market";
 
 interface MarketChartProps {
   snapshot: MarketSnapshot | null;
   liveUpdate: MarketUpdateEvent | null;
+  chartTimeframe: TimeframeType;
+  strategyTimeframe: TimeframeType;
+  isChartLoading: boolean;
+  livePriceLines?: PriceLineOverlay[];
 }
 
 const CHART_OPTIONS = {
@@ -42,7 +47,14 @@ const CHART_OPTIONS = {
   },
 } as const;
 
-export function MarketChart({ snapshot, liveUpdate }: MarketChartProps) {
+export function MarketChart({
+  snapshot,
+  liveUpdate,
+  chartTimeframe,
+  strategyTimeframe,
+  isChartLoading,
+  livePriceLines,
+}: MarketChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
@@ -178,11 +190,18 @@ export function MarketChart({ snapshot, liveUpdate }: MarketChartProps) {
     chartRef.current?.timeScale().fitContent();
   }, [snapshot, syncPriceLines]);
 
-  // Aktualizacja kolejną świecą na żywo z WebSocketu
+  // Aktualizacja linii poziomów cenowych (Entry/SL/TP) również w podglądzie M5/H1
+  useEffect(() => {
+    if (!livePriceLines) return;
+    syncPriceLines(livePriceLines);
+  }, [livePriceLines, syncPriceLines]);
+
+  // Aktualizacja kolejną świecą na żywo z WebSocketu (wyłącznie w natywnym interwale silnika)
   useEffect(() => {
     if (
       !liveUpdate ||
       liveUpdate.symbol !== activeSymbolRef.current ||
+      (liveUpdate.timeframe ?? strategyTimeframe) !== chartTimeframe ||
       !candleSeriesRef.current ||
       !emaFastSeriesRef.current ||
       !emaSlowSeriesRef.current
@@ -218,7 +237,9 @@ export function MarketChart({ snapshot, liveUpdate }: MarketChartProps) {
     });
 
     syncPriceLines(evaluation.overlays.price_lines);
-  }, [liveUpdate, syncPriceLines]);
+  }, [liveUpdate, chartTimeframe, strategyTimeframe, syncPriceLines]);
+
+  const isPreviewTimeframe = chartTimeframe !== strategyTimeframe;
 
   return (
     <div className="chart-shell">
@@ -229,7 +250,17 @@ export function MarketChart({ snapshot, liveUpdate }: MarketChartProps) {
         <span className="legend-item">
           <i className="dot dot-slow" /> EMA 50
         </span>
+        {isPreviewTimeframe && (
+          <span className="chart-tf-pill">
+            Podgląd {chartTimeframe} (silnik {strategyTimeframe})
+          </span>
+        )}
       </div>
+      {isChartLoading && (
+        <div className="chart-loading-pill" role="status" aria-live="polite">
+          Ładowanie świec {chartTimeframe}...
+        </div>
+      )}
       <div ref={containerRef} className="chart-canvas" />
     </div>
   );

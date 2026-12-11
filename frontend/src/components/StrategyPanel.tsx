@@ -8,14 +8,27 @@ import {
 interface StrategyPanelProps {
   evaluation: StrategyEvaluation | null;
   timeframe: TimeframeType;
+  chartTimeframe?: TimeframeType;
+  profileRiskRewards?: number[];
 }
 
-export function StrategyPanel({ evaluation, timeframe }: StrategyPanelProps) {
+function formatRiskRewardList(values: number[]): string {
+  return values.map((rr) => `1 : ${rr}`).join(" / ");
+}
+
+export function StrategyPanel({
+  evaluation,
+  timeframe,
+  chartTimeframe,
+  profileRiskRewards,
+}: StrategyPanelProps) {
   if (!evaluation) {
     return <div className="empty-state">Oczekiwanie na dane strategii...</div>;
   }
 
   const isPreview = evaluation.signals_enabled === false;
+  const isDifferentChartTf =
+    chartTimeframe !== undefined && chartTimeframe !== timeframe;
   const hasLevels =
     evaluation.entry !== null &&
     evaluation.stop_loss !== null &&
@@ -46,6 +59,13 @@ export function StrategyPanel({ evaluation, timeframe }: StrategyPanelProps) {
           {evaluation.signal}
         </span>
       </div>
+
+      {isDifferentChartTf && (
+        <div className="chart-tf-notice" role="status">
+          Podgląd wykresu: <strong>{chartTimeframe}</strong> · Silnik sygnałowy pracuje na{" "}
+          <strong>{timeframe}</strong>
+        </div>
+      )}
 
       {isPreview && (
         <div className="preview-notice" role="status">
@@ -108,7 +128,25 @@ export function StrategyPanel({ evaluation, timeframe }: StrategyPanelProps) {
         </div>
         <div className="level-card">
           <span>Risk / Reward</span>
-          <strong>1 : {evaluation.risk_reward}</strong>
+          <strong>
+            {(() => {
+              const activeRrs = evaluation.active_risk_rewards;
+              if (activeRrs && activeRrs.length > 0) {
+                return formatRiskRewardList(activeRrs);
+              }
+              if (evaluation.signal === "BUY" || evaluation.signal === "SELL") {
+                return `1 : ${evaluation.risk_reward}`;
+              }
+              const configuredRrs =
+                evaluation.profile_risk_rewards &&
+                evaluation.profile_risk_rewards.length > 0
+                  ? evaluation.profile_risk_rewards
+                  : profileRiskRewards && profileRiskRewards.length > 0
+                    ? profileRiskRewards
+                    : [evaluation.risk_reward];
+              return formatRiskRewardList(configuredRrs);
+            })()}
+          </strong>
         </div>
       </div>
 

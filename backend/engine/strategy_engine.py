@@ -15,13 +15,11 @@ from .feed_base import TIMEFRAME_SECONDS, MarketFeed
 from .markets import is_in_session, load_market_profiles
 from .models import (
     Candle,
-    FeedMode,
     MarketProfile,
     SignalLogEntry,
     StrategyEvaluation,
     TimeframeType,
 )
-from .replay_feed import ReplayFeed
 from .signal_tracker import SignalTracker, build_signal_entry, resolve_signal_on_candle
 
 logger = logging.getLogger("gabtrade.engine")
@@ -38,9 +36,7 @@ class StrategyEngine:
     def __init__(
         self,
         config_path: Path,
-        feed_mode: FeedMode = "binance",
         timeframe: TimeframeType = "M15",
-        replay_interval_sec: float = 1.5,
         binance_poll_sec: float = 3.0,
         history_size: int = 500,
         warmup_bars: int = 250,
@@ -49,15 +45,16 @@ class StrategyEngine:
         email_notifier: EmailNotifier | None = None,
         store: CandleStore | None = None,
         db_path: Path | str | None = None,
+        startup_retry_delays: tuple[float, ...] = (1.0, 2.0, 4.0),
     ) -> None:
         self._profiles: dict[str, MarketProfile] = load_market_profiles(config_path)
         self._strategy = create_strategy("PullbackStrategy")
         self._history_size = history_size
         self._warmup_bars = warmup_bars
-        self._replay_interval_sec = replay_interval_sec
         self._binance_poll_sec = binance_poll_sec
         self._break_even_r = break_even_r
         self._email_notifier = email_notifier
+        self._startup_retry_delays = startup_retry_delays
         if store is not None:
             self._store: CandleStore | None = store
             self._owns_store = False
@@ -70,10 +67,10 @@ class StrategyEngine:
         self._last_poll_wall_time: float = 0.0
         self._last_prune_wall_time: float = 0.0
 
-        self._feed_mode: FeedMode = feed_mode
         self._timeframe: TimeframeType = timeframe
-        self._feed: MarketFeed = self._build_feed(feed_mode, timeframe)
+        self._feed: MarketFeed = self._build_feed(timeframe)
         self._lock = asyncio.Lock()
+        self._pending_initial_sync: set[str] = set()
 
         self._candles: dict[str, deque[Candle]] = {
             sym: deque(maxlen=history_size) for sym in self._profiles
@@ -119,9 +116,6 @@ class StrategyEngine:
         return None
 
     def _active_store(self) -> CandleStore | None:
-        """Zwraca magazyn SQLite wyłącznie w trybie live (replay jest całkowicie izolowany)."""
-        if self._feed_mode != "binance":
-            return None
         return self._store
 
     def close(self) -> None:
@@ -137,17 +131,11 @@ class StrategyEngine:
             return max(self._warmup_bars, H1_WARMUP_MIN_BARS + 20)
         return 0
 
-    def _build_feed(self, feed_mode: FeedMode, timeframe: TimeframeType) -> MarketFeed:
-        if feed_mode == "binance":
-            return BinanceFeed(
-                profiles=self._profiles,
-                timeframe=timeframe,
-                poll_interval_sec=self._binance_poll_sec,
-            )
-        return ReplayFeed(
-            symbols=list(self._profiles.keys()),
+    def _build_feed(self, timeframe: TimeframeType) -> MarketFeed:
+        return BinanceFeed(
+            profiles=self._profiles,
             timeframe=timeframe,
-            poll_interval_sec=self._replay_interval_sec,
+            poll_interval_sec=self._binance_poll_sec,
         )
 
     @property
@@ -155,12 +143,8 @@ class StrategyEngine:
         return list(self._profiles.keys())
 
     @property
-    def feed_mode(self) -> FeedMode:
-        return self._feed_mode
-
-    @property
     def mode(self) -> str:
-        return "live" if self._feed_mode == "binance" else "replay"
+        return "live"
 
     @property
     def timeframe(self) -> TimeframeType:
@@ -174,18 +158,22 @@ class StrategyEngine:
         return symbol in self._profiles
 
     def _is_in_session(self, profile: MarketProfile, unix_sec: int) -> bool:
-        # W trybie replay wyłączamy filtr sesji, żeby móc testować sygnały o każdej porze
-        if self._feed_mode == "replay":
-            return True
         return is_in_session(profile, unix_sec)
 
-    async def _fetch_h1_initial(self, sym: str, count: int) -> list[Candle]:
+    async def _fetch_tf_initial(
+        self, sym: str, tf: TimeframeType, count: int
+    ) -> list[Candle]:
         try:
             return await self._feed.fetch_initial_history(  # type: ignore[call-arg]
-                sym, count=count, timeframe="H1"
+                sym, count=count, timeframe=tf
             )
         except TypeError:
+            if tf == self._timeframe:
+                return await self._feed.fetch_initial_history(sym, count=count)
             return []
+
+    async def _fetch_h1_initial(self, sym: str, count: int) -> list[Candle]:
+        return await self._fetch_tf_initial(sym, "H1", count)
 
     async def _fetch_h1_latest(self, sym: str) -> list[Candle]:
         try:
@@ -274,32 +262,56 @@ class StrategyEngine:
             evaluation.reason = f"{evaluation.reason} (sygnały wyłączone)"
         return evaluation
 
+    async def _fetch_initial_with_backoff(
+        self, sym: str, count: int, tf: TimeframeType | None = None
+    ) -> list[Candle]:
+        target_tf = tf or self._timeframe
+        last_exc: Exception | None = None
+        attempts = (0.0, *self._startup_retry_delays)
+        for idx, delay in enumerate(attempts):
+            if delay > 0.0:
+                logger.warning(
+                    "Ponawiam pobranie historii %s (%s) za %.1fs (próba %d/%d)...",
+                    sym,
+                    target_tf,
+                    delay,
+                    idx + 1,
+                    len(attempts),
+                )
+                await asyncio.sleep(delay)
+            try:
+                bars = await self._fetch_tf_initial(sym, target_tf, count=count)
+                if bars:
+                    return bars
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "Błąd inicjalizacji feedu dla %s (%s): %s",
+                    sym,
+                    target_tf,
+                    exc,
+                )
+        if last_exc is not None:
+            logger.error(
+                "Nie udało się pobrać historii początkowej %s (%s) przy starcie (%s) — praca na buforze lokalnym do czasu odzyskania sieci",
+                sym,
+                target_tf,
+                last_exc,
+            )
+        return []
+
     async def _fetch_initial_histories(
-        self, feed_mode: FeedMode, timeframe: TimeframeType
+        self, timeframe: TimeframeType
     ) -> tuple[dict[str, list[Candle]], dict[str, list[Candle]]]:
         histories: dict[str, list[Candle]] = {}
-        failed_binance = False
 
         for sym in self._profiles:
-            try:
-                histories[sym] = await self._feed.fetch_initial_history(
-                    sym, count=self._warmup_bars
-                )
-            except Exception as exc:
-                logger.error("Błąd inicjalizacji feedu %s dla %s: %s", feed_mode, sym, exc)
-                histories[sym] = []
-                if feed_mode == "binance":
-                    failed_binance = True
-
-        # Automatyczny fallback na replay, jeśli brak sieci przy starcie w trybie binance
-        if failed_binance and not any(histories.values()):
-            logger.warning("Brak odpowiedzi z Binance — przełączam tymczasowo na tryb replay")
-            self._feed_mode = "replay"
-            self._feed = self._build_feed("replay", timeframe)
-            for sym in self._profiles:
-                histories[sym] = await self._feed.fetch_initial_history(
-                    sym, count=self._warmup_bars
-                )
+            bars = await self._fetch_initial_with_backoff(
+                sym, count=self._warmup_bars, tf=timeframe
+            )
+            histories[sym] = bars
+            if not bars:
+                self._pending_initial_sync.add(sym)
 
         h1_histories: dict[str, list[Candle]] = {}
         for sym, profile in self._profiles.items():
@@ -391,6 +403,17 @@ class StrategyEngine:
         self._last_evaluated_closed_time[sym] = last_closed_time
         return by_tracker
 
+    @staticmethod
+    def _configured_profile_risk_rewards(profile: MarketProfile) -> list[float]:
+        subprofiles = profile.signal_profiles()
+        enabled_subs = [sub for sub in subprofiles if sub.signals_enabled]
+        source = enabled_subs if enabled_subs else list(subprofiles)
+        unique_rrs: list[float] = []
+        for sub in source:
+            if sub.risk_reward not in unique_rrs:
+                unique_rrs.append(sub.risk_reward)
+        return unique_rrs
+
     def _evaluate_display(self, sym: str, profile: MarketProfile) -> StrategyEvaluation | None:
         candles_list = list(self._candles[sym])
         htf_bias = self._compute_htf_bias(sym, profile)
@@ -399,25 +422,59 @@ class StrategyEngine:
             return None
         last = candles_list[-1]
         subprofiles = profile.signal_profiles()
+        configured_rrs = self._configured_profile_risk_rewards(profile)
+
+        open_signals: list[SignalLogEntry] = []
         active_tracker: SignalTracker | None = None
-        for sub in reversed(subprofiles):
+        for sub in subprofiles:
             if sub.signals_enabled:
                 tr = self._trackers[self._tracker_key(sub)]
-                if tr.get_open_signal(sym) is not None:
+                open_sig = tr.get_open_signal(sym)
+                if open_sig is not None:
+                    open_signals.append(open_sig)
                     active_tracker = tr
-                    break
 
         has_open = active_tracker is not None
+        in_session = self._is_in_session(profile, last.time)
         ev = self._strategy.evaluate(
             candles_list,
             profile,
             is_closed=last.is_closed,
-            in_session=self._is_in_session(profile, last.time),
+            in_session=in_session,
             has_open_position=has_open,
             htf_bias=htf_bias,
             sl_atr_mult=profile.sl_atr_mult,
         )
+        ev.profile_risk_rewards = list(configured_rrs)
         ev = self._apply_signals_guard(ev, profile)
+
+        if open_signals:
+            active_rrs: list[float] = []
+            for open_sig in open_signals:
+                if open_sig.risk_reward not in active_rrs:
+                    active_rrs.append(open_sig.risk_reward)
+            ev.active_risk_rewards = active_rrs
+        elif ev.signal in ("BUY", "SELL"):
+            if len(subprofiles) > 1:
+                matched_rrs: list[float] = []
+                for sub in subprofiles:
+                    if not sub.signals_enabled:
+                        continue
+                    sub_ev = self._strategy.evaluate(
+                        candles_list,
+                        sub,
+                        is_closed=last.is_closed,
+                        in_session=self._is_in_session(sub, last.time),
+                        has_open_position=False,
+                        htf_bias=self._compute_htf_bias(sym, sub),
+                        sl_atr_mult=sub.sl_atr_mult,
+                    )
+                    if sub_ev.signal == ev.signal and sub.risk_reward not in matched_rrs:
+                        matched_rrs.append(sub.risk_reward)
+                ev.active_risk_rewards = matched_rrs or [ev.risk_reward]
+            else:
+                ev.active_risk_rewards = [ev.risk_reward]
+
         if not profile.signals_enabled or active_tracker is None:
             return ev
         return active_tracker.attach_active_position_overlays(ev)
@@ -444,8 +501,8 @@ class StrategyEngine:
         tf_sec = TIMEFRAME_SECONDS[tf]
         bars_needed = max(60, int((end_sec - start_sec) // tf_sec) + 5)
         try:
-            if tf == "H1" and self._timeframe != "H1":
-                fetched = await self._fetch_h1_initial(sym, count=bars_needed)
+            if tf != self._timeframe:
+                fetched = await self._fetch_tf_initial(sym, tf, count=bars_needed)
             else:
                 fetched = await self._feed.fetch_initial_history(sym, count=bars_needed)
         except Exception as exc:
@@ -501,20 +558,23 @@ class StrategyEngine:
 
         min_ts, max_ts, count = store.get_bounds(sym, timeframe)
         if count == 0 or max_ts is None or count < self._warmup_bars:
-            try:
-                init_count = max(self._warmup_bars, self._history_size)
-                init_bars = await self._feed.fetch_initial_history(sym, count=init_count)
-                store.upsert_candles(sym, timeframe, [c for c in init_bars if c.is_closed])
-                closed_init = [c for c in init_bars if c.is_closed]
-                if oldest_open_ts is not None and closed_init:
+            init_count = max(self._warmup_bars, self._history_size)
+            init_bars = await self._fetch_initial_with_backoff(
+                sym, count=init_count, tf=timeframe
+            )
+            closed_init = [c for c in init_bars if c.is_closed]
+            if closed_init:
+                store.upsert_candles(sym, timeframe, closed_init)
+                if oldest_open_ts is not None:
                     earliest_init = min(c.time for c in closed_init)
                     if oldest_open_ts < earliest_init:
                         backfill = await self._fetch_candles_range_safe(
                             sym, timeframe, oldest_open_ts, earliest_init - tf_sec
                         )
                         store.upsert_candles(sym, timeframe, backfill)
-            except Exception as exc:
-                logger.warning("Błąd inicjalizacji świec %s (%s): %s", sym, timeframe, exc)
+                self._pending_initial_sync.discard(sym)
+            else:
+                self._pending_initial_sync.add(sym)
         else:
             if oldest_open_ts is not None and min_ts is not None and oldest_open_ts < min_ts:
                 backfill = await self._fetch_candles_range_safe(
@@ -526,6 +586,18 @@ class StrategyEngine:
                     sym, timeframe, max_ts + tf_sec, feed_end_sec
                 )
                 store.upsert_candles(sym, timeframe, gap_bars)
+                if not gap_bars and not latest_bars:
+                    self._pending_initial_sync.add(sym)
+            if not latest_bars:
+                logger.warning(
+                    "Binance REST chwilowo niedostępny dla %s (%s) — korzystam z bufora SQLite (%d świec) i ponowię w tle",
+                    sym,
+                    timeframe,
+                    count,
+                )
+                self._pending_initial_sync.add(sym)
+            else:
+                self._pending_initial_sync.discard(sym)
 
         if closed_latest:
             store.upsert_candles(sym, timeframe, closed_latest)
@@ -654,17 +726,17 @@ class StrategyEngine:
         return resolved_entries, close_emails
 
     async def initialize(self) -> None:
-        await self.configure(self._feed_mode, self._timeframe)
+        await self.configure(self._timeframe)
 
-    async def configure(self, feed_mode: FeedMode, timeframe: TimeframeType) -> None:
+    async def configure(self, timeframe: TimeframeType) -> None:
         recovery_close_emails: list[
             tuple[SignalLogEntry, MarketProfile, TimeframeType]
         ] = []
 
         async with self._lock:
-            self._feed_mode = feed_mode
             self._timeframe = timeframe
-            self._feed = self._build_feed(feed_mode, timeframe)
+            self._feed = self._build_feed(timeframe)
+            self._pending_initial_sync.clear()
 
             for tracker in self._trackers.values():
                 tracker.clear()
@@ -693,7 +765,7 @@ class StrategyEngine:
                 self._last_prune_wall_time = now_wall
                 self._last_poll_wall_time = now_wall
             else:
-                histories, h1_histories = await self._fetch_initial_histories(feed_mode, timeframe)
+                histories, h1_histories = await self._fetch_initial_histories(timeframe)
                 for sym, profile in self._profiles.items():
                     warmup_by_tracker = self._warmup_symbol(
                         sym, profile, histories[sym], h1_histories[sym]
@@ -725,7 +797,7 @@ class StrategyEngine:
                     )
                     logger.info("Aktywne profile %s: %s", sym, summary)
 
-        if self._email_notifier is not None and self.mode == "live":
+        if self._email_notifier is not None:
             for closed_sig, profile, tf in recovery_close_emails:
                 await self._email_notifier.notify_close(
                     closed_sig, profile, tf, is_gap_recovery=True
@@ -810,13 +882,62 @@ class StrategyEngine:
 
                 profile = self._profiles[sym]
                 subprofiles = profile.signal_profiles()
+                dq = self._candles[sym]
+
+                if sym in self._pending_initial_sync and len(dq) < self._warmup_bars:
+                    if store is not None:
+                        oldest_open = min(
+                            (
+                                open_sig.time
+                                for sub in subprofiles
+                                if (open_sig := self._trackers[self._tracker_key(sub)].get_open_signal(sym))
+                                is not None
+                            ),
+                            default=None,
+                        )
+                        await self._sync_symbol_candles_with_store(
+                            store, sym, profile, self._timeframe, oldest_open
+                        )
+                        resolved_gap, recovery_emails = self._resolve_open_positions_on_gap(
+                            store, sym, profile, self._timeframe
+                        )
+                        changed_signals.extend(resolved_gap)
+                        pending_recovery_close_emails.extend(recovery_emails)
+                    else:
+                        init_bars = await self._fetch_initial_with_backoff(
+                            sym, count=self._warmup_bars, tf=self._timeframe
+                        )
+                        req_h1 = self._required_h1_warmup_bars(profile)
+                        h1_bars: list[Candle] = []
+                        if req_h1 > 0:
+                            if self._timeframe == "H1" and len(init_bars) >= req_h1:
+                                h1_bars = list(init_bars)
+                            else:
+                                try:
+                                    h1_bars = await self._fetch_h1_initial(sym, count=req_h1)
+                                except Exception:
+                                    h1_bars = []
+                        warmup_by_tracker = self._warmup_symbol(
+                            sym, profile, init_bars, h1_bars
+                        )
+                        for tkey, entries in warmup_by_tracker.items():
+                            self._trackers[tkey].extend_sorted(entries)
+                        if init_bars:
+                            self._pending_initial_sync.discard(sym)
+
+                    if dq:
+                        display_eval = self._evaluate_display(sym, profile)
+                        if display_eval is not None:
+                            self._evaluations[sym] = display_eval
+                            updates.append((sym, dq[-1], display_eval))
+                    continue
+
                 await self._refresh_h1_if_needed(sym, profile, result)
                 if store is not None and self._timeframe != "H1":
                     closed_h1 = [c for c in self._h1_candles[sym] if c.is_closed]
                     if closed_h1:
                         store.upsert_candles(sym, "H1", closed_h1[-5:])
 
-                dq = self._candles[sym]
                 last_closed_ts = self._last_evaluated_closed_time[sym]
                 earliest_in_result = min(c.time for c in result)
                 candle_gap = (
@@ -824,8 +945,13 @@ class StrategyEngine:
                     and last_closed_ts > 0
                     and earliest_in_result > (last_closed_ts + tf_sec)
                 )
+                startup_catchup = (
+                    store is not None
+                    and sym in self._pending_initial_sync
+                    and last_closed_ts > 0
+                )
 
-                if store is not None and (candle_gap or wall_gap):
+                if store is not None and (candle_gap or wall_gap or startup_catchup):
                     gap_end_sec = max(c.time for c in result)
                     gap_bars = (
                         await self._fetch_candles_range_safe(
@@ -869,12 +995,14 @@ class StrategyEngine:
                             self._last_evaluated_closed_time[sym],
                             max(c.time for c in closed_combined),
                         )
+                    self._pending_initial_sync.discard(sym)
                     logger.info(
                         "Wykryto lukę czasową dla %s (%d świec zamkniętych) — zaktualizowano wskaźniki i pozycje OPEN bez otwierania historycznych wejść",
                         sym,
                         len(closed_combined),
                     )
                 else:
+                    self._pending_initial_sync.discard(sym)
                     for candle in result:
                         if dq and candle.time < dq[-1].time:
                             continue
@@ -967,7 +1095,7 @@ class StrategyEngine:
                 if pruned > 0:
                     logger.info("Cykliczna retencja SQLite: usunięto %d wygasłych świec", pruned)
 
-        if self._email_notifier is not None and self.mode == "live":
+        if self._email_notifier is not None:
             if pending_open_emails:
                 await self._email_notifier.notify_signal_batch(pending_open_emails)
             for closed_sig, profile, tf in pending_close_emails:
@@ -995,9 +1123,96 @@ class StrategyEngine:
         )
         return {
             "symbol": symbol,
-            "feed": self._feed_mode,
             "timeframe": self._timeframe,
+            "strategy_timeframe": self._timeframe,
             "signals_enabled": profile.signals_enabled,
+            "profile_risk_rewards": self._configured_profile_risk_rewards(profile),
+            "htf_bias": htf_bias,
+            "candles": [c.to_chart_dict() for c in candles_list],
+            "indicators": indicators,
+            "evaluation": evaluation.to_dict() if evaluation else None,
+        }
+
+    async def get_chart_snapshot(
+        self, symbol: str, timeframe: TimeframeType | None = None
+    ) -> dict[str, Any]:
+        if symbol not in self._profiles:
+            raise KeyError(f"Nieznany symbol: {symbol}")
+        target_tf: TimeframeType = timeframe or self._timeframe
+        if target_tf not in TIMEFRAME_SECONDS:
+            raise ValueError(f"Nieobsługiwany interwał wykresu: {target_tf}")
+
+        if target_tf == self._timeframe:
+            return self.get_snapshot(symbol)
+
+        profile = self._profiles[symbol]
+        tf_sec = TIMEFRAME_SECONDS[target_tf]
+        now_sec = int(time.time())
+        latest_closed_open_ts = ((now_sec // tf_sec) * tf_sec) - tf_sec
+        target_limit = self._history_size
+
+        candles_list: list[Candle] = []
+        if self._store is not None:
+            candles_list = self._store.load_candles(
+                symbol, target_tf, limit=target_limit
+            )
+        elif target_tf == "H1" and self._h1_candles.get(symbol):
+            candles_list = list(self._h1_candles[symbol])[-target_limit:]
+
+        needs_initial = len(candles_list) < 250
+        is_stale = (not candles_list) or (candles_list[-1].time < latest_closed_open_ts)
+
+        if needs_initial:
+            fetched: list[Candle] = []
+            try:
+                fetched = await self._fetch_tf_initial(symbol, target_tf, count=300)
+            except Exception as exc:
+                logger.warning(
+                    "Błąd pobierania historii początkowej wykresu %s (%s): %s",
+                    symbol,
+                    target_tf,
+                    exc,
+                )
+            closed_fetched = [c for c in fetched if c.is_closed]
+            if closed_fetched:
+                if self._store is not None:
+                    self._store.upsert_candles(symbol, target_tf, closed_fetched)
+                    candles_list = self._store.load_candles(
+                        symbol, target_tf, limit=target_limit
+                    )
+                else:
+                    candles_list = closed_fetched[-target_limit:]
+        elif is_stale:
+            delta_start = candles_list[-1].time + tf_sec
+            delta_bars = await self._fetch_candles_range_safe(
+                symbol, target_tf, delta_start, now_sec
+            )
+            closed_delta = [c for c in delta_bars if c.is_closed]
+            if closed_delta:
+                if self._store is not None:
+                    self._store.upsert_candles(symbol, target_tf, closed_delta)
+                    candles_list = self._store.load_candles(
+                        symbol, target_tf, limit=target_limit
+                    )
+                else:
+                    by_ts = {c.time: c for c in candles_list}
+                    for c in closed_delta:
+                        by_ts[c.time] = c
+                    candles_list = [by_ts[ts] for ts in sorted(by_ts)[-target_limit:]]
+
+        indicators = self._strategy.build_indicator_history(candles_list, profile.digits)
+        evaluation = self._evaluations.get(symbol)
+        htf_bias = (
+            evaluation.htf_bias
+            if evaluation is not None
+            else self._current_htf_bias.get(symbol)
+        )
+        return {
+            "symbol": symbol,
+            "timeframe": target_tf,
+            "strategy_timeframe": self._timeframe,
+            "signals_enabled": profile.signals_enabled,
+            "profile_risk_rewards": self._configured_profile_risk_rewards(profile),
             "htf_bias": htf_bias,
             "candles": [c.to_chart_dict() for c in candles_list],
             "indicators": indicators,

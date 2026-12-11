@@ -14,7 +14,7 @@ from engine.email_notifier import EmailNotifier
 from engine.settings import AppSettings, get_resource_path, load_app_settings
 from engine.strategy_engine import StrategyEngine
 
-APP_VERSION = "0.3.3"
+APP_VERSION = "0.3.4"
 
 logger = logging.getLogger("gabtrade.server")
 
@@ -39,9 +39,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     engine = StrategyEngine(
         config_path=get_resource_path("config/markets.yaml"),
-        feed_mode=active_settings.default_feed,
         timeframe=active_settings.default_timeframe,
-        replay_interval_sec=active_settings.replay_interval_sec,
         binance_poll_sec=active_settings.binance_poll_sec,
         email_notifier=email_notifier,
         store=store,
@@ -55,9 +53,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         logger.info(
-            "Uruchamianie GabTrade Engine v%s (feed=%s, timeframe=%s, db=%s)",
+            "Uruchamianie GabTrade Engine v%s (timeframe=%s, db=%s)",
             APP_VERSION,
-            active_settings.default_feed,
             active_settings.default_timeframe,
             store.db_path,
         )

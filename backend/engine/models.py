@@ -4,7 +4,6 @@ from typing import Any, Literal
 SignalType = Literal["BUY", "SELL", "WAIT"]
 RegimeType = Literal["TREND_UP", "TREND_DOWN", "RANGING", "HIGH_SPREAD", "OUT_OF_SESSION"]
 OutcomeType = Literal["OPEN", "WIN", "LOSS", "BE", "EOD_CLOSE"]
-FeedMode = Literal["binance", "replay"]
 TimeframeType = Literal["M5", "M15", "H1"]
 BinanceMarketType = Literal["spot", "futures"]
 
@@ -85,6 +84,8 @@ class StrategyEvaluation:
     stop_loss: float | None = None
     take_profit: float | None = None
     risk_reward: float = 2.0
+    profile_risk_rewards: list[float] = field(default_factory=list)
+    active_risk_rewards: list[float] = field(default_factory=list)
     signals_enabled: bool = True
     htf_bias: str | None = None
     profile_id: str | None = None

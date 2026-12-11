@@ -27,7 +27,6 @@ from engine.email_notifier import (
 )
 from engine.markets import is_in_session, load_market_profiles
 from engine.models import Candle, MarketProfile, SignalLogEntry
-from engine.replay_feed import ReplayFeed
 from engine.settings import AppSettings, EmailSettings, get_resource_path, load_app_settings
 from engine.signal_tracker import SignalTracker, build_signal_entry, resolve_signal_on_candle
 from engine.strategy_engine import StrategyEngine
@@ -715,17 +714,7 @@ class SignalTrackerTests(unittest.TestCase):
         self.assertLess(float(metrics["total_r"]), 0.0)
 
 
-class CandleStoreAndReplayTests(unittest.TestCase):
-    def test_replay_feed_is_deterministic(self) -> None:
-        feed_a = ReplayFeed(["US500"], timeframe="M5", seed=42)
-        feed_b = ReplayFeed(["US500"], timeframe="M5", seed=42)
-        import asyncio
-
-        hist_a = asyncio.run(feed_a.fetch_initial_history("US500", count=20))
-        hist_b = asyncio.run(feed_b.fetch_initial_history("US500", count=20))
-        self.assertEqual(len(hist_a), 20)
-        self.assertEqual([c.close for c in hist_a], [c.close for c in hist_b])
-
+class CandleStoreTests(unittest.TestCase):
     def test_candle_store_roundtrip_and_prune(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "test.db"
@@ -970,7 +959,7 @@ class StrategyEngineV030Tests(unittest.TestCase):
         self.assertIsNone(engine._break_even_r)
 
         fake_feed = FakeFeed()
-        engine._build_feed = lambda _mode, _tf: fake_feed  # type: ignore[method-assign]
+        engine._build_feed = lambda _tf: fake_feed  # type: ignore[method-assign]
 
         asyncio.run(engine.initialize())
         self.assertTrue(fake_feed.h1_counts and fake_feed.h1_counts[0] >= 250)
@@ -1026,12 +1015,10 @@ class StrategyEngineV030Tests(unittest.TestCase):
                 settings=AppSettings(
                     is_packaged=False,
                     api_token="test-token",
-                    replay_interval_sec=1.5,
                     binance_poll_sec=3.0,
-                    default_feed="binance",
                     default_timeframe="M15",
                 ),
-                app_version="0.3.0",
+                app_version="0.3.4",
             )
             ws_overview = ws_mgr._overview_payload()
             self.assertEqual(ws_overview["markets"]["GOLD"]["htf_bias"], "UP")
@@ -1052,27 +1039,6 @@ class StrategyEngineV030Tests(unittest.TestCase):
         self.assertIsNotNone(bt_res.open_signal)
         assert bt_res.open_signal is not None
         self.assertEqual(bt_res.open_signal.signal, "BUY")
-
-    def test_engine_replay_mode_initializes_and_steps_with_h1_bias(self) -> None:
-        import asyncio
-
-        engine = StrategyEngine(
-            config_path=get_resource_path("config/markets.yaml"),
-            feed_mode="replay",
-        )
-        asyncio.run(engine.initialize())
-        self.assertEqual(engine.timeframe, "M15")
-        self.assertEqual(engine.symbols, ["GOLD", "US500", "US100"])
-
-        overview = engine.get_overview()
-        self.assertIn(overview["GOLD"]["htf_bias"], ("UP", "DOWN", "NEUTRAL"))
-        self.assertTrue(overview["GOLD"]["signals_enabled"])
-        self.assertFalse(overview["US500"]["signals_enabled"])
-        self.assertIsNone(overview["US500"]["htf_bias"])
-
-        updates, changed = asyncio.run(engine.step_all())
-        self.assertEqual(len(updates), 3)
-        self.assertEqual([s for s in changed if s.symbol in ("US500", "US100")], [])
 
 
 class EmailNotifierTests(unittest.TestCase):
@@ -1256,7 +1222,7 @@ class EmailNotifierTests(unittest.TestCase):
         with self.assertRaises(EmailNotConfiguredError):
             asyncio.run(disabled_notifier.send_test_email())
 
-    def test_strategy_engine_blocks_email_in_replay_warmup_and_preview_markets(self) -> None:
+    def test_strategy_engine_blocks_email_in_warmup_and_preview_markets(self) -> None:
         import asyncio
         from unittest.mock import MagicMock, patch
 
@@ -1348,37 +1314,24 @@ class EmailNotifierTests(unittest.TestCase):
             smtp_inst = MagicMock()
             mock_ssl.return_value.__enter__.return_value = smtp_inst
 
-            # 1. Tryb replay -> twarda blokada wysyłki e-mail
-            replay_notifier = EmailNotifier(settings)
-            replay_engine = StrategyEngine(
-                config_path=get_resource_path("config/markets.yaml"),
-                feed_mode="replay",
-                email_notifier=replay_notifier,
-            )
-            asyncio.run(replay_engine.initialize())
-            asyncio.run(replay_engine.step_all())
-            self.assertEqual(smtp_inst.send_message.call_count, 0)
-
-            # 2. Warmup w trybie live -> brak e-maila dla historycznego pullbacku z warmupu
+            # 1. Warmup w trybie live -> brak e-maila dla historycznego pullbacku z warmupu
             warmup_notifier = EmailNotifier(settings)
             warmup_engine = StrategyEngine(
                 config_path=get_resource_path("config/markets.yaml"),
-                feed_mode="binance",
                 email_notifier=warmup_notifier,
             )
-            warmup_engine._build_feed = lambda _m, _tf: LiveFakeFeed(True)  # type: ignore[method-assign]
+            warmup_engine._build_feed = lambda _tf: LiveFakeFeed(True)  # type: ignore[method-assign]
             asyncio.run(warmup_engine.initialize())
             self.assertEqual(smtp_inst.send_message.call_count, 0)
 
-            # 3. Nowy sygnał live po warmupie -> e-mail wyłącznie dla GOLD (signals_enabled=True),
+            # 2. Nowy sygnał live po warmupie -> e-mail wyłącznie dla GOLD (signals_enabled=True),
             # nigdy dla US500/US100 (signals_enabled=False)
             live_notifier = EmailNotifier(settings)
             live_engine = StrategyEngine(
                 config_path=get_resource_path("config/markets.yaml"),
-                feed_mode="binance",
                 email_notifier=live_notifier,
             )
-            live_engine._build_feed = lambda _m, _tf: LiveFakeFeed(False)  # type: ignore[method-assign]
+            live_engine._build_feed = lambda _tf: LiveFakeFeed(False)  # type: ignore[method-assign]
             asyncio.run(live_engine.initialize())
             self.assertEqual(smtp_inst.send_message.call_count, 0)
 
@@ -1885,11 +1838,15 @@ class DualProfileV032Tests(unittest.TestCase):
 
         engine = StrategyEngine(config_path=get_resource_path("config/markets.yaml"))
         feed = DualFeed()
-        engine._build_feed = lambda _m, _tf: feed  # type: ignore[method-assign]
+        engine._build_feed = lambda _tf: feed  # type: ignore[method-assign]
 
         asyncio.run(engine.initialize())
         self.assertTrue(feed.h1_counts and feed.h1_counts[0] >= 250)
-        self.assertEqual(engine.get_overview()["GOLD"]["htf_bias"], "UP")
+        init_overview = engine.get_overview()
+        self.assertEqual(init_overview["GOLD"]["htf_bias"], "UP")
+        self.assertEqual(init_overview["GOLD"]["profile_risk_rewards"], [2.0, 3.0])
+        self.assertEqual(init_overview["GOLD"]["active_risk_rewards"], [])
+        self.assertEqual(init_overview["US500"]["profile_risk_rewards"], [2.0])
 
         # Krok 1 (14:00 UTC): oba profile otwierają BUY? Sprawdźmy najpierw 17:00 UTC (po 16:00 -> TYLKO B-SWING!)
         pb_1700 = Candle(
@@ -1907,6 +1864,7 @@ class DualProfileV032Tests(unittest.TestCase):
         self.assertEqual(len(changed_1700), 1)
         self.assertEqual(changed_1700[0].profile_id, "B-SWING")
         self.assertEqual(changed_1700[0].risk_reward, 3.0)
+        self.assertEqual(engine.get_overview()["GOLD"]["active_risk_rewards"], [3.0])
 
         # Krok 2 (następnego dnia o 10:00 UTC): B-SWING wciąż OPEN, ale A-INTRADAY (niezależny tracker!) otwiera BUY
         # Budujemy łagodną konsolidację M15 (wzrost łączny ~1 pkt < TP B-SWING ~6.75 pkt)
@@ -1954,6 +1912,7 @@ class DualProfileV032Tests(unittest.TestCase):
         self.assertEqual(len(a_entries), 1)
         self.assertEqual(a_entries[0].signal, "BUY")
         self.assertEqual(a_entries[0].risk_reward, 2.0)
+        self.assertEqual(engine.get_overview()["GOLD"]["active_risk_rewards"], [2.0, 3.0])
 
         # Krok 3 (2026-12-09 21:30 UTC): zamyka się WYŁĄCZNIE A-INTRADAY (EOD 21:30 UTC), B-SWING nadal OPEN!
         t_next_2130 = int(datetime(2026, 12, 9, 21, 30, tzinfo=timezone.utc).timestamp())
@@ -1979,6 +1938,7 @@ class DualProfileV032Tests(unittest.TestCase):
         log_by_pid = {item["profile_id"]: item for item in log}
         self.assertNotEqual(log_by_pid["A-INTRADAY"]["outcome"], "OPEN")
         self.assertEqual(log_by_pid["B-SWING"]["outcome"], "OPEN")
+        self.assertEqual(engine.get_overview()["GOLD"]["active_risk_rewards"], [3.0])
         # Nieużywana zmienna t_2130 dla czytelności zakresu czasu
         self.assertGreater(t_next_2130, t_2130)
 
@@ -2293,7 +2253,7 @@ class PersistentDaemonV033Tests(unittest.TestCase):
                     store=store1,
                 )
                 feed1 = FeedRun1()
-                engine1._build_feed = lambda _m, _tf: feed1  # type: ignore[method-assign]
+                engine1._build_feed = lambda _tf: feed1  # type: ignore[method-assign]
                 asyncio.run(engine1.initialize())
 
                 feed1.fetch_latest = lambda symbol, timeframe=None: asyncio.sleep(0, result=[h1_candles[-1]] if timeframe == "H1" else [pb_1400])  # type: ignore[method-assign]
@@ -2314,7 +2274,7 @@ class PersistentDaemonV033Tests(unittest.TestCase):
                     email_notifier=notifier2,
                     store=store2,
                 )
-                engine2._build_feed = lambda _m, _tf: FeedRun2()  # type: ignore[method-assign]
+                engine2._build_feed = lambda _tf: FeedRun2()  # type: ignore[method-assign]
                 asyncio.run(engine2.initialize())
 
                 self.assertIsNotNone(engine2._trackers["GOLD:A-INTRADAY"].get_open_signal("GOLD"))
@@ -2432,7 +2392,7 @@ class PersistentDaemonV033Tests(unittest.TestCase):
                         store=store_r,
                     )
                     seq_r = warmup_m15 + in_range_bars
-                    engine_r._build_feed = lambda _m, _tf: GapFeed(seq_r)  # type: ignore[method-assign]
+                    engine_r._build_feed = lambda _tf: GapFeed(seq_r)  # type: ignore[method-assign]
                     asyncio.run(engine_r.initialize())
 
                     self.assertEqual(smtp_inst.send_message.call_count, 0)
@@ -2465,7 +2425,7 @@ class PersistentDaemonV033Tests(unittest.TestCase):
                         email_notifier=notifier1,
                         store=store1,
                     )
-                    engine1._build_feed = lambda _m, _tf: GapFeed(seq_tp)  # type: ignore[method-assign]
+                    engine1._build_feed = lambda _tf: GapFeed(seq_tp)  # type: ignore[method-assign]
                     asyncio.run(engine1.initialize())
 
                     self.assertEqual(smtp_inst.send_message.call_count, 1)
@@ -2501,7 +2461,7 @@ class PersistentDaemonV033Tests(unittest.TestCase):
                         email_notifier=notifier2,
                         store=store2,
                     )
-                    engine2._build_feed = lambda _m, _tf: GapFeed(seq_tp)  # type: ignore[method-assign]
+                    engine2._build_feed = lambda _tf: GapFeed(seq_tp)  # type: ignore[method-assign]
                     asyncio.run(engine2.initialize())
 
                     self.assertEqual(smtp_inst.send_message.call_count, 1)  # Nadal 1!
@@ -2591,7 +2551,7 @@ class PersistentDaemonV033Tests(unittest.TestCase):
                         email_notifier=notifier,
                         store=store,
                     )
-                    engine._build_feed = lambda _m, _tf: EodGapFeed()  # type: ignore[method-assign]
+                    engine._build_feed = lambda _tf: EodGapFeed()  # type: ignore[method-assign]
                     asyncio.run(engine.initialize())
 
                     self.assertEqual(smtp_inst.send_message.call_count, 1)
@@ -2684,7 +2644,7 @@ class PersistentDaemonV033Tests(unittest.TestCase):
                         email_notifier=notifier1,
                         store=store1,
                     )
-                    engine1._build_feed = lambda _m, _tf: feed  # type: ignore[method-assign]
+                    engine1._build_feed = lambda _tf: feed  # type: ignore[method-assign]
                     asyncio.run(engine1.initialize())
 
                     # Po wybudzeniu pojawia się luka czasowa zawierająca historical_pullback
@@ -2757,23 +2717,219 @@ class PersistentDaemonV033Tests(unittest.TestCase):
                     self.assertFalse(asyncio.run(notifier2.notify_signal(sig3, gold, "UP", "M15")))
                     self.assertEqual(notifier2.get_status()["sent_today"], 2)
 
-                # Izolacja trybu replay: brak zapisów do tracked_signals / email_alert_log
-                with CandleStore(db_path=db_path) as store3:
-                    replay_notifier = EmailNotifier(
-                        self._email_settings(max_per_day=20),
-                        utc_date_provider=lambda: fixed_day,
-                        store=store3,
-                    )
-                    replay_engine = StrategyEngine(
-                        config_path=get_resource_path("config/markets.yaml"),
-                        feed_mode="replay",
-                        email_notifier=replay_notifier,
-                        store=store3,
-                    )
-                    asyncio.run(replay_engine.initialize())
-                    asyncio.run(replay_engine.step_all())
-                    self.assertEqual(store3.load_open_tracked_signals(), [])
-                    self.assertEqual(store3.count_email_alerts_for_date(fixed_day.isoformat()), 2)
+
+class ChartTimeframeAndResilienceV034Tests(unittest.TestCase):
+    @staticmethod
+    def _build_bars(tf_sec: int, end_ts: int, count: int, base_price: float = 2600.0) -> list[Candle]:
+        bars: list[Candle] = []
+        price = base_price
+        start_ts = end_ts - ((count - 1) * tf_sec)
+        for i in range(count):
+            open_p = price
+            close_p = price + (0.4 if i % 3 != 2 else -0.2)
+            bars.append(
+                Candle(
+                    time=start_ts + i * tf_sec,
+                    open=round(open_p, 2),
+                    high=round(max(open_p, close_p) + 0.3, 2),
+                    low=round(min(open_p, close_p) - 0.3, 2),
+                    close=round(close_p, 2),
+                    volume=150.0,
+                    spread=0.1,
+                    is_closed=True,
+                )
+            )
+            price = close_p
+        return bars
+
+    def test_chart_snapshot_m5_h1_uses_sqlite_cache_fetches_delta_and_keeps_m15_engine_intact(self) -> None:
+        import asyncio
+        import time as pytime
+
+        now_sec = int(pytime.time())
+        m15_latest_closed = ((now_sec // 900) * 900) - 900
+        m5_latest_closed = ((now_sec // 300) * 300) - 300
+        h1_latest_closed = ((now_sec // 3600) * 3600) - 3600
+
+        m15_bars = self._build_bars(900, m15_latest_closed, 260)
+        m5_bars = self._build_bars(300, m5_latest_closed, 300, base_price=2610.0)
+        h1_bars = self._build_bars(3600, h1_latest_closed, 300, base_price=2400.0)
+
+        class MultiTfFeed:
+            timeframe = "M15"
+            poll_interval_sec = 3.0
+
+            def __init__(self) -> None:
+                self.initial_calls: list[tuple[str, str, int]] = []
+                self.range_calls: list[tuple[str, str, int, int]] = []
+
+            async def fetch_initial_history(
+                self, symbol: str, count: int = 150, timeframe: str | None = None
+            ) -> list[Candle]:
+                tf = timeframe or "M15"
+                self.initial_calls.append((symbol, tf, count))
+                if tf == "M5":
+                    return list(m5_bars[-count:])
+                if tf == "H1":
+                    return list(h1_bars[-count:])
+                return list(m15_bars[-count:])
+
+            async def fetch_latest(
+                self, symbol: str, timeframe: str | None = None
+            ) -> list[Candle]:
+                tf = timeframe or "M15"
+                if tf == "H1":
+                    return [h1_bars[-1]]
+                return [m15_bars[-1]]
+
+            async def fetch_history_range(
+                self,
+                symbol: str,
+                start_sec: int,
+                end_sec: int,
+                timeframe: str | None = None,
+            ) -> list[Candle]:
+                tf = timeframe or "M15"
+                self.range_calls.append((symbol, tf, start_sec, end_sec))
+                src = m5_bars if tf == "M5" else (h1_bars if tf == "H1" else m15_bars)
+                return [c for c in src if start_sec <= c.time <= end_sec]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "chart_tf.db"
+            with CandleStore(db_path=db_path) as store:
+                # Wstępnie zapisujemy starszy cache M5 (brakuje 3 ostatnich świec)
+                store.upsert_candles("GOLD", "M5", m5_bars[:-3])
+
+                feed = MultiTfFeed()
+                engine = StrategyEngine(
+                    config_path=get_resource_path("config/markets.yaml"),
+                    store=store,
+                    startup_retry_delays=(),
+                )
+                engine._build_feed = lambda _tf: feed  # type: ignore[method-assign]
+                asyncio.run(engine.initialize())
+
+                calls_after_init = len(feed.initial_calls) + len(feed.range_calls)
+                m15_buf_before = list(engine._candles["GOLD"])
+
+                # 1. Natywny M15 -> 0 wywołań sieciowych
+                snap_m15 = asyncio.run(engine.get_chart_snapshot("GOLD", timeframe="M15"))
+                self.assertEqual(snap_m15["timeframe"], "M15")
+                self.assertEqual(snap_m15["strategy_timeframe"], "M15")
+                self.assertNotIn("feed", snap_m15)
+                self.assertEqual(
+                    len(feed.initial_calls) + len(feed.range_calls),
+                    calls_after_init,
+                )
+
+                # 2. Przełączenie na M5 -> dociąga wyłącznie brakującą deltę (3 świece) dla GOLD
+                snap_m5_first = asyncio.run(engine.get_chart_snapshot("GOLD", timeframe="M5"))
+                self.assertEqual(snap_m5_first["timeframe"], "M5")
+                self.assertEqual(snap_m5_first["strategy_timeframe"], "M15")
+                self.assertEqual(len(snap_m5_first["candles"]), 300)
+                self.assertEqual(snap_m5_first["candles"][-1]["time"], m5_bars[-1].time)
+                self.assertEqual(len(snap_m5_first["indicators"]["ema_fast"]), 300)
+                self.assertEqual(len(snap_m5_first["indicators"]["ema_slow"]), 300)
+                self.assertEqual(snap_m5_first["htf_bias"], engine.get_overview()["GOLD"]["htf_bias"])
+                self.assertEqual(
+                    [(sym, tf) for sym, tf, _, _ in feed.range_calls if tf == "M5"],
+                    [("GOLD", "M5")],
+                )
+
+                # 3. Drugie przełączenie na M5 -> natychmiast z SQLite (0 nowych wywołań sieciowych!)
+                range_count_before = len(feed.range_calls)
+                init_count_before = len(feed.initial_calls)
+                snap_m5_cached = asyncio.run(engine.get_chart_snapshot("GOLD", timeframe="M5"))
+                self.assertEqual(len(snap_m5_cached["candles"]), 300)
+                self.assertEqual(len(feed.range_calls), range_count_before)
+                self.assertEqual(len(feed.initial_calls), init_count_before)
+
+                # 4. Przełączenie na H1 -> korzysta z SQLite, nie modyfikuje bufora M15 silnika
+                snap_h1 = asyncio.run(engine.get_chart_snapshot("GOLD", timeframe="H1"))
+                self.assertEqual(snap_h1["timeframe"], "H1")
+                self.assertEqual(snap_h1["strategy_timeframe"], "M15")
+                self.assertGreaterEqual(len(snap_h1["candles"]), 250)
+                self.assertEqual(list(engine._candles["GOLD"]), m15_buf_before)
+
+    def test_resilient_startup_retries_and_recovers_using_sqlite_buffer(self) -> None:
+        import asyncio
+        import time as pytime
+
+        now_sec = int(pytime.time())
+        m15_latest_closed = ((now_sec // 900) * 900) - 900
+        h1_latest_closed = ((now_sec // 3600) * 3600) - 3600
+
+        m15_bars = self._build_bars(900, m15_latest_closed, 260)
+        h1_bars = self._build_bars(3600, h1_latest_closed, 260, base_price=2400.0)
+
+        class FlakyFeed:
+            timeframe = "M15"
+            poll_interval_sec = 3.0
+
+            def __init__(self) -> None:
+                self.online = False
+                self.initial_attempts = 0
+
+            async def fetch_initial_history(
+                self, symbol: str, count: int = 150, timeframe: str | None = None
+            ) -> list[Candle]:
+                self.initial_attempts += 1
+                if not self.online:
+                    raise ConnectionError("Binance chwilowo niedostępny")
+                tf = timeframe or "M15"
+                return list(h1_bars[-count:] if tf == "H1" else m15_bars[-count:])
+
+            async def fetch_latest(
+                self, symbol: str, timeframe: str | None = None
+            ) -> list[Candle]:
+                if not self.online:
+                    return []
+                tf = timeframe or "M15"
+                return [h1_bars[-1]] if tf == "H1" else [m15_bars[-1]]
+
+            async def fetch_history_range(
+                self,
+                symbol: str,
+                start_sec: int,
+                end_sec: int,
+                timeframe: str | None = None,
+            ) -> list[Candle]:
+                if not self.online:
+                    return []
+                tf = timeframe or "M15"
+                src = h1_bars if tf == "H1" else m15_bars
+                return [c for c in src if start_sec <= c.time <= end_sec]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "resilient.db"
+            with CandleStore(db_path=db_path) as store:
+                # Zapisujemy bufor SQLite dla GOLD (brak 2 ostatnich świec M15)
+                store.upsert_candles("GOLD", "M15", m15_bars[:-2])
+                store.upsert_candles("GOLD", "H1", h1_bars)
+
+                feed = FlakyFeed()
+                engine = StrategyEngine(
+                    config_path=get_resource_path("config/markets.yaml"),
+                    store=store,
+                    startup_retry_delays=(0.01, 0.01),
+                )
+                engine._build_feed = lambda _tf: feed  # type: ignore[method-assign]
+
+                # Start mimo awarii sieci -> nie spada do replay, używa bufora SQLite
+                asyncio.run(engine.initialize())
+                self.assertEqual(engine.mode, "live")
+                self.assertEqual(len(engine._candles["GOLD"]), 258)
+                self.assertGreater(feed.initial_attempts, 1)
+                self.assertIn("GOLD", engine._pending_initial_sync)
+                self.assertIn("US500", engine._pending_initial_sync)
+
+                # Sieć wraca -> step_all() dociąga lukę dla GOLD oraz pełną historię dla US500/US100
+                feed.online = True
+                updates, _ = asyncio.run(engine.step_all())
+                self.assertEqual(len(updates), 3)
+                self.assertEqual(engine._candles["GOLD"][-1].time, m15_bars[-1].time)
+                self.assertGreaterEqual(len(engine._candles["US500"]), 250)
+                self.assertEqual(engine._pending_initial_sync, set())
 
 
 if __name__ == "__main__":

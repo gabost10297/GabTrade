@@ -13,9 +13,9 @@ export function App() {
     health,
     wsStatus,
     error,
-    feedMode,
-    timeframe,
-    isSwitching,
+    strategyTimeframe,
+    chartTimeframe,
+    isChartLoading,
     alertsEnabled,
     emailStatus,
     isSendingTestEmail,
@@ -27,7 +27,7 @@ export function App() {
     liveUpdate,
     signalLog,
     selectMarket,
-    updateConfig,
+    selectChartTimeframe,
     toggleAlerts,
     sendTestEmail,
   } = useMarketStream();
@@ -41,7 +41,7 @@ export function App() {
   for (const [sym, ev] of Object.entries(overview)) {
     latestPrices[sym] = ev.price;
   }
-  if (snapshot?.evaluation) {
+  if (snapshot?.evaluation && (snapshot.timeframe ?? strategyTimeframe) === strategyTimeframe) {
     const lastCandle = snapshot.candles[snapshot.candles.length - 1];
     latestPrices[snapshot.symbol] =
       lastCandle?.close ?? snapshot.evaluation.price;
@@ -53,17 +53,16 @@ export function App() {
   return (
     <div className="app-shell">
       <TopBar
-        version={health?.version ?? "0.3.3"}
-        feedMode={feedMode}
-        timeframe={timeframe}
-        isSwitching={isSwitching}
+        version={health?.version ?? "0.3.4"}
+        strategyTimeframe={strategyTimeframe}
+        chartTimeframe={chartTimeframe}
         alertsEnabled={alertsEnabled}
         emailStatus={emailStatus}
         isSendingTestEmail={isSendingTestEmail}
         emailTestFeedback={emailTestFeedback}
         backendUrl={backendUrl}
         wsStatus={wsStatus}
-        onConfigChange={updateConfig}
+        onChartTimeframeChange={selectChartTimeframe}
         onToggleAlerts={toggleAlerts}
         onSendTestEmail={sendTestEmail}
       />
@@ -79,11 +78,23 @@ export function App() {
 
       <main className="workspace">
         <section className="chart-panel">
-          <MarketChart snapshot={snapshot} liveUpdate={liveUpdate} />
+          <MarketChart
+            snapshot={snapshot}
+            liveUpdate={liveUpdate}
+            chartTimeframe={chartTimeframe}
+            strategyTimeframe={strategyTimeframe}
+            isChartLoading={isChartLoading}
+            livePriceLines={activeEval?.overlays.price_lines}
+          />
         </section>
 
         <aside className="strategy-panel">
-          <StrategyPanel evaluation={activeEval} timeframe={timeframe} />
+          <StrategyPanel
+            evaluation={activeEval}
+            timeframe={strategyTimeframe}
+            chartTimeframe={chartTimeframe}
+            profileRiskRewards={snapshot?.profile_risk_rewards}
+          />
           <SignalLogPanel
             signalLog={signalLog}
             activeSymbol={activeSymbol}

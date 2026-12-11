@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from engine.models import FeedMode, TimeframeType
+from engine.models import TimeframeType
 from engine.settings import AppSettings
 from engine.strategy_engine import StrategyEngine
 
@@ -27,6 +27,7 @@ class ConnectionManager:
         self._settings = settings
         self._app_version = app_version
         self._subscriptions: dict[WebSocket, str] = {}
+        self._chart_timeframes: dict[WebSocket, TimeframeType] = {}
 
     @staticmethod
     async def _safe_send(ws: WebSocket, payload: dict[str, Any]) -> bool:
@@ -39,7 +40,6 @@ class ConnectionManager:
     def _overview_payload(self) -> dict[str, Any]:
         return {
             "type": "overview",
-            "feed": self._engine.feed_mode,
             "timeframe": self._engine.timeframe,
             "markets": self._engine.get_overview(),
         }
@@ -47,34 +47,34 @@ class ConnectionManager:
     def _snapshot_payload(self, symbol: str) -> dict[str, Any]:
         return {"type": "snapshot", **self._engine.get_snapshot(symbol)}
 
+    async def _snapshot_payload_async(
+        self, symbol: str, timeframe: TimeframeType | None = None
+    ) -> dict[str, Any]:
+        snap = await self._engine.get_chart_snapshot(symbol, timeframe=timeframe)
+        return {"type": "snapshot", **snap}
+
     def _signal_log_payload(self) -> dict[str, Any]:
         return {"type": "signal_log", "signals": self._engine.get_signal_log(limit=50)}
-
-    def _config_updated_payload(self) -> dict[str, Any]:
-        return {
-            "type": "config_updated",
-            "feed": self._engine.feed_mode,
-            "timeframe": self._engine.timeframe,
-        }
 
     def _prune_dead(self, dead_sockets: set[WebSocket]) -> None:
         for ws in dead_sockets:
             self._subscriptions.pop(ws, None)
+            self._chart_timeframes.pop(ws, None)
 
     async def broadcast_full_state(self) -> None:
         if not self._subscriptions:
             return
 
-        config_msg = self._config_updated_payload()
         overview_msg = self._overview_payload()
         signal_log_msg = self._signal_log_payload()
         dead_sockets: set[WebSocket] = set()
 
         for ws, active_symbol in list(self._subscriptions.items()):
+            chart_tf = self._chart_timeframes.get(ws, self._engine.timeframe)
+            snap_msg = await self._snapshot_payload_async(active_symbol, chart_tf)
             ok = (
-                await self._safe_send(ws, config_msg)
-                and await self._safe_send(ws, overview_msg)
-                and await self._safe_send(ws, self._snapshot_payload(active_symbol))
+                await self._safe_send(ws, overview_msg)
+                and await self._safe_send(ws, snap_msg)
                 and await self._safe_send(ws, signal_log_msg)
             )
             if not ok:
@@ -109,7 +109,6 @@ class ConnectionManager:
                         {
                             "type": "market_update",
                             "symbol": active_symbol,
-                            "feed": self._engine.feed_mode,
                             "timeframe": self._engine.timeframe,
                             "signals_enabled": evaluation.signals_enabled,
                             "htf_bias": evaluation.htf_bias,
@@ -166,7 +165,6 @@ class ConnectionManager:
                 "type": "welcome",
                 "version": self._app_version,
                 "markets": self._engine.symbols,
-                "feed": self._engine.feed_mode,
                 "timeframe": self._engine.timeframe,
             }
         )
@@ -180,21 +178,16 @@ class ConnectionManager:
             await ws.send_json({"type": "pong"})
         elif msg_type == "subscribe":
             sym = str(msg.get("symbol", "")).upper()
+            raw_tf = msg.get("timeframe")
+            chart_tf: TimeframeType = (
+                raw_tf
+                if raw_tf in ("M5", "M15", "H1")
+                else self._chart_timeframes.get(ws, self._engine.timeframe)
+            )
             if self._engine.has_symbol(sym):
                 self._subscriptions[ws] = sym
-                await ws.send_json(self._snapshot_payload(sym))
-        elif msg_type == "set_config":
-            raw_feed = msg.get("feed")
-            raw_tf = msg.get("timeframe")
-            new_feed: FeedMode = (
-                raw_feed if raw_feed in ("binance", "replay") else self._engine.feed_mode
-            )
-            new_tf: TimeframeType = (
-                raw_tf if raw_tf in ("M5", "M15", "H1") else self._engine.timeframe
-            )
-            if new_feed != self._engine.feed_mode or new_tf != self._engine.timeframe:
-                await self._engine.configure(new_feed, new_tf)
-                await self.broadcast_full_state()
+                self._chart_timeframes[ws] = chart_tf
+                await ws.send_json(await self._snapshot_payload_async(sym, chart_tf))
 
     async def handle_websocket(self, ws: WebSocket) -> None:
         if not await self._authenticate_ws(ws):
@@ -202,6 +195,7 @@ class ConnectionManager:
 
         default_symbol = self._engine.symbols[0]
         self._subscriptions[ws] = default_symbol
+        self._chart_timeframes[ws] = self._engine.timeframe
 
         try:
             await self._send_initial_state(ws, default_symbol)
@@ -227,3 +221,4 @@ class ConnectionManager:
             pass
         finally:
             self._subscriptions.pop(ws, None)
+            self._chart_timeframes.pop(ws, None)

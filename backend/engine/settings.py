@@ -3,7 +3,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .models import FeedMode, TimeframeType
+from .models import TimeframeType
 
 
 def get_backend_root() -> Path:
@@ -85,9 +85,7 @@ def load_email_settings() -> EmailSettings:
 class AppSettings:
     is_packaged: bool
     api_token: str
-    replay_interval_sec: float
     binance_poll_sec: float
-    default_feed: FeedMode
     default_timeframe: TimeframeType
     email: EmailSettings = field(default_factory=EmailSettings)
     max_ws_clients: int = 10
@@ -103,11 +101,7 @@ def load_app_settings() -> AppSettings:
             "Brak wymaganego GABTRADE_API_TOKEN w zmiennych środowiskowych"
         )
 
-    replay_interval_sec = max(0.5, float(os.getenv("GABTRADE_REPLAY_INTERVAL", "1.5")))
     binance_poll_sec = max(1.5, float(os.getenv("GABTRADE_BINANCE_POLL", "3.0")))
-    default_feed: FeedMode = (
-        "replay" if os.getenv("GABTRADE_FEED", "binance").lower() == "replay" else "binance"
-    )
     raw_tf = os.getenv("GABTRADE_TIMEFRAME", "M15").upper()
     default_timeframe: TimeframeType = raw_tf if raw_tf in ("M5", "M15", "H1") else "M15"
 
@@ -119,9 +113,7 @@ def load_app_settings() -> AppSettings:
     return AppSettings(
         is_packaged=is_packaged,
         api_token=api_token,
-        replay_interval_sec=replay_interval_sec,
         binance_poll_sec=binance_poll_sec,
-        default_feed=default_feed,
         default_timeframe=default_timeframe,
         email=load_email_settings(),
         allowed_origins=allowed_origins,

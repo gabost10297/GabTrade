@@ -3,7 +3,6 @@ import {
   BackendConfig,
   EmailAlertStatus,
   EmailTestFeedback,
-  FeedMode,
   HealthResponse,
   MarketSnapshot,
   MarketUpdateEvent,
@@ -31,9 +30,9 @@ export interface MarketStreamState {
   health: HealthResponse | null;
   wsStatus: string;
   error: string | null;
-  feedMode: FeedMode;
-  timeframe: TimeframeType;
-  isSwitching: boolean;
+  strategyTimeframe: TimeframeType;
+  chartTimeframe: TimeframeType;
+  isChartLoading: boolean;
   alertsEnabled: boolean;
   emailStatus: EmailAlertStatus | null;
   isSendingTestEmail: boolean;
@@ -45,7 +44,7 @@ export interface MarketStreamState {
   liveUpdate: MarketUpdateEvent | null;
   signalLog: SignalLogEntry[];
   selectMarket: (symbol: string) => void;
-  updateConfig: (nextFeed: FeedMode, nextTf: TimeframeType) => void;
+  selectChartTimeframe: (nextTf: TimeframeType) => void;
   toggleAlerts: () => void;
   sendTestEmail: () => Promise<void>;
 }
@@ -74,9 +73,9 @@ export function useMarketStream(): MarketStreamState {
   const [wsStatus, setWsStatus] = useState<string>("Łączenie...");
   const [error, setError] = useState<string | null>(null);
 
-  const [feedMode, setFeedMode] = useState<FeedMode>("binance");
-  const [timeframe, setTimeframe] = useState<TimeframeType>("M15");
-  const [isSwitching, setIsSwitching] = useState<boolean>(false);
+  const [strategyTimeframe, setStrategyTimeframe] = useState<TimeframeType>("M15");
+  const [chartTimeframe, setChartTimeframe] = useState<TimeframeType>("M15");
+  const [isChartLoading, setIsChartLoading] = useState<boolean>(false);
   const [alertsEnabled, setAlertsEnabled] = useState<boolean>(
     loadInitialAlertsEnabled
   );
@@ -96,12 +95,24 @@ export function useMarketStream(): MarketStreamState {
   const backendConfigRef = useRef<BackendConfig | null>(null);
   const emailFeedbackTimerRef = useRef<number | null>(null);
   const activeSymbolRef = useRef<string>(activeSymbol);
+  const chartTimeframeRef = useRef<TimeframeType>(chartTimeframe);
+  const strategyTimeframeRef = useRef<TimeframeType>(strategyTimeframe);
+  const chartAbortRef = useRef<AbortController | null>(null);
+  const chartReqIdRef = useRef<number>(0);
   const alertsEnabledRef = useRef<boolean>(alertsEnabled);
   const seenOpenSignalIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     activeSymbolRef.current = activeSymbol;
   }, [activeSymbol]);
+
+  useEffect(() => {
+    chartTimeframeRef.current = chartTimeframe;
+  }, [chartTimeframe]);
+
+  useEffect(() => {
+    strategyTimeframeRef.current = strategyTimeframe;
+  }, [strategyTimeframe]);
 
   useEffect(() => {
     alertsEnabledRef.current = alertsEnabled;
@@ -115,9 +126,11 @@ export function useMarketStream(): MarketStreamState {
   useEffect(() => {
     let cancelled = false;
 
-    const applyConfigFields = (feed?: FeedMode, tf?: TimeframeType) => {
-      if (feed) setFeedMode(feed);
-      if (tf) setTimeframe(tf);
+    const applyStrategyTf = (tf?: TimeframeType) => {
+      if (tf) {
+        setStrategyTimeframe(tf);
+        strategyTimeframeRef.current = tf;
+      }
     };
 
     const handleServerMessage = (msg: WsServerMessage) => {
@@ -127,38 +140,44 @@ export function useMarketStream(): MarketStreamState {
           if (Array.isArray(msg.markets) && msg.markets.length > 0) {
             setMarkets(msg.markets);
           }
-          applyConfigFields(msg.feed, msg.timeframe);
-          break;
-        case "config_updated":
-          applyConfigFields(msg.feed, msg.timeframe);
-          setIsSwitching(false);
+          applyStrategyTf(msg.timeframe);
           break;
         case "overview":
           if (msg.markets) setOverview(msg.markets);
-          applyConfigFields(msg.feed, msg.timeframe);
+          applyStrategyTf(msg.timeframe);
           break;
-        case "snapshot":
+        case "snapshot": {
           if (!msg.symbol) break;
-          setActiveSymbol(msg.symbol);
-          activeSymbolRef.current = msg.symbol;
-          applyConfigFields(msg.feed, msg.timeframe);
+          if (msg.symbol !== activeSymbolRef.current) break;
+          const snapTf = msg.timeframe ?? strategyTimeframeRef.current;
+          if (snapTf !== chartTimeframeRef.current) break;
+          if (msg.strategy_timeframe) {
+            applyStrategyTf(msg.strategy_timeframe);
+          }
           setSnapshot({
             symbol: msg.symbol,
-            feed: msg.feed,
-            timeframe: msg.timeframe,
+            timeframe: snapTf,
+            strategy_timeframe: msg.strategy_timeframe,
             signals_enabled: msg.signals_enabled,
+            profile_risk_rewards: msg.profile_risk_rewards,
             htf_bias: msg.htf_bias,
             candles: msg.candles,
             indicators: msg.indicators,
             evaluation: msg.evaluation,
           });
           setLiveUpdate(null);
-          setIsSwitching(false);
+          setIsChartLoading(false);
           break;
-        case "market_update":
-          if (msg.symbol === activeSymbolRef.current) {
+        }
+        case "market_update": {
+          const updateTf = msg.timeframe ?? strategyTimeframeRef.current;
+          if (
+            msg.symbol === activeSymbolRef.current &&
+            updateTf === chartTimeframeRef.current
+          ) {
             setLiveUpdate({
               symbol: msg.symbol,
+              timeframe: updateTf,
               signals_enabled: msg.signals_enabled,
               htf_bias: msg.htf_bias,
               candle: msg.candle,
@@ -166,6 +185,7 @@ export function useMarketStream(): MarketStreamState {
             });
           }
           break;
+        }
         case "signal_log":
           if (Array.isArray(msg.signals)) {
             for (const entry of msg.signals) {
@@ -229,7 +249,7 @@ export function useMarketStream(): MarketStreamState {
 
         setHealth(data);
         setMarkets(data.markets);
-        applyConfigFields(data.feed, data.timeframe);
+        applyStrategyTf(data.timeframe);
         if (data.markets.length > 0) {
           const initialSym = data.markets.includes("GOLD")
             ? "GOLD"
@@ -269,13 +289,13 @@ export function useMarketStream(): MarketStreamState {
         ws.onerror = () => {
           if (!cancelled) {
             setWsStatus("Błąd WebSocket");
-            setIsSwitching(false);
+            setIsChartLoading(false);
           }
         };
 
         ws.onclose = (event) => {
           if (cancelled) return;
-          setIsSwitching(false);
+          setIsChartLoading(false);
           setWsStatus(
             event.code === 1008 ? "Odrzucono autoryzację (1008)" : "Rozłączono"
           );
@@ -291,6 +311,7 @@ export function useMarketStream(): MarketStreamState {
 
     return () => {
       cancelled = true;
+      chartAbortRef.current?.abort();
       if (emailFeedbackTimerRef.current !== null) {
         window.clearTimeout(emailFeedbackTimerRef.current);
       }
@@ -301,33 +322,76 @@ export function useMarketStream(): MarketStreamState {
 
   const selectMarket = useCallback(
     (symbol: string) => {
-      if (symbol === activeSymbol) return;
+      if (symbol === activeSymbolRef.current) return;
+      chartAbortRef.current?.abort();
+      chartReqIdRef.current += 1;
       setActiveSymbol(symbol);
       activeSymbolRef.current = symbol;
+      setLiveUpdate(null);
       if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: "subscribe", symbol }));
+        setIsChartLoading(chartTimeframeRef.current !== strategyTimeframeRef.current);
+        wsRef.current.send(
+          JSON.stringify({
+            type: "subscribe",
+            symbol,
+            timeframe: chartTimeframeRef.current,
+          })
+        );
       }
     },
-    [activeSymbol]
+    []
   );
 
-  const updateConfig = useCallback(
-    (nextFeed: FeedMode, nextTf: TimeframeType) => {
-      if (isSwitching) return;
-      if (nextFeed === feedMode && nextTf === timeframe) return;
-      if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+  const selectChartTimeframe = useCallback(async (nextTf: TimeframeType) => {
+    if (nextTf === chartTimeframeRef.current) return;
 
-      setIsSwitching(true);
-      wsRef.current.send(
-        JSON.stringify({
-          type: "set_config",
-          feed: nextFeed,
-          timeframe: nextTf,
-        })
+    chartAbortRef.current?.abort();
+    const controller = new AbortController();
+    chartAbortRef.current = controller;
+    const reqId = ++chartReqIdRef.current;
+
+    const targetSymbol = activeSymbolRef.current;
+    setChartTimeframe(nextTf);
+    chartTimeframeRef.current = nextTf;
+    setLiveUpdate(null);
+    setIsChartLoading(nextTf !== strategyTimeframeRef.current);
+
+    try {
+      const config =
+        backendConfigRef.current ??
+        (await window.tradingDesk.getBackendConfig());
+      backendConfigRef.current = config;
+
+      const res = await fetch(
+        `${config.url}/markets/${encodeURIComponent(targetSymbol)}/snapshot?timeframe=${encodeURIComponent(nextTf)}`,
+        {
+          headers: { "X-App-Token": config.token },
+          signal: controller.signal,
+        }
       );
-    },
-    [feedMode, timeframe, isSwitching]
-  );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+      const data: MarketSnapshot = await res.json();
+      if (
+        controller.signal.aborted ||
+        reqId !== chartReqIdRef.current ||
+        data.symbol !== activeSymbolRef.current ||
+        (data.timeframe ?? nextTf) !== chartTimeframeRef.current
+      ) {
+        return;
+      }
+
+      setSnapshot(data);
+      setLiveUpdate(null);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      console.warn("Błąd pobierania snapshotu wykresu:", err);
+    } finally {
+      if (reqId === chartReqIdRef.current) {
+        setIsChartLoading(false);
+      }
+    }
+  }, []);
 
   const toggleAlerts = useCallback(() => {
     setAlertsEnabled((prev) => !prev);
@@ -400,9 +464,9 @@ export function useMarketStream(): MarketStreamState {
     health,
     wsStatus,
     error,
-    feedMode,
-    timeframe,
-    isSwitching,
+    strategyTimeframe,
+    chartTimeframe,
+    isChartLoading,
     alertsEnabled,
     emailStatus,
     isSendingTestEmail,
@@ -414,7 +478,7 @@ export function useMarketStream(): MarketStreamState {
     liveUpdate,
     signalLog,
     selectMarket,
-    updateConfig,
+    selectChartTimeframe,
     toggleAlerts,
     sendTestEmail,
   };

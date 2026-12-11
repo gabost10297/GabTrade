@@ -2,15 +2,13 @@ import asyncio
 import logging
 
 from .binance_client import BinanceRestClient
-from .models import Candle, FeedMode, MarketProfile, TimeframeType
+from .models import Candle, MarketProfile, TimeframeType
 
 logger = logging.getLogger("gabtrade.binance_feed")
 
 
 class BinanceFeed:
     """Publiczny asynchroniczny feed danych rynkowych Binance (Spot + Futures)."""
-
-    mode: FeedMode = "binance"
 
     def __init__(
         self,

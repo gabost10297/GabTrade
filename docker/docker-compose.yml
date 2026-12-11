@@ -8,9 +8,12 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
-      - ../backend:/app
+      - gabtrade_data:/app/data
     env_file:
       # Przekazuje GABTRADE_API_TOKEN oraz zmienne EMAIL_* / SMTP_* spoza repozytorium
       - ${GABTRADE_ENV_FILE:-${HOME}/.config/gabtrade/.env}
     environment:
       - PYTHONUNBUFFERED=1
+
+volumes:
+  gabtrade_data:
